@@ -110,7 +110,7 @@ function normalizeShipTitle(name: string, config: CruiseLineConfig): string {
  *
  * Each port is an <li class="c229_item"> containing:
  *   - .e58_text > span          — port name (or "At Sea")
- *   - .c228_list_item > span    — time string (may be absent for sea days)
+ *   - .c228_list_item           — time row (may use multiple spans, e.g. time + "Overnight")
  *
  * Time string formats:
  *   "04:00 PM Embark"           → departure only (day 1 / embarkation)
@@ -132,7 +132,13 @@ function parseSchedulePortRows(html: string): ParsedPortRow[] {
       portName.toLowerCase().includes("sea day") ||
       portName.toLowerCase().includes("cruising");
 
-    const timeRaw = $li.find(".c228_list_item span").first().text().trim();
+    // Use full text of the time row — "Overnight" is often in a sibling span, not the first one.
+    const timeRaw = $li
+      .find(".c228_list_item")
+      .first()
+      .text()
+      .replace(/\s+/g, " ")
+      .trim();
 
     let arrival: string | undefined;
     let departure: string | undefined;
@@ -164,6 +170,10 @@ function parseSchedulePortRows(html: string): ParsedPortRow[] {
         arrival = to24h(disembarkMatch[1]);
       } else if (overnightMatch) {
         arrival = to24h(overnightMatch[1]);
+      } else if (/\bovernight\b/i.test(timeRaw)) {
+        // Time + Overnight split across nodes → full row still contains "overnight"
+        const firstTime = timeRaw.match(/(\d{1,2}:\d{2}\s*[AP]M)/i);
+        if (firstTime) arrival = to24h(firstTime[1]);
       } else if (singleTimeMatch) {
         departure = to24h(singleTimeMatch[1]);
       }
@@ -171,6 +181,30 @@ function parseSchedulePortRows(html: string): ParsedPortRow[] {
 
     rows.push({ port: portName, isSeaDay, arrival, departure });
   });
+
+  // If the ship stays at the same port across consecutive days, NCL often shows
+  // a single time on day 1 (arrival) and a single time on the last day (departure),
+  // with blank time rows in between. Normalize that shape to match PortCall semantics.
+  for (let i = 0; i < rows.length; ) {
+    const start = i;
+    const port = rows[i].port;
+    const isSea = rows[i].isSeaDay;
+    i++;
+    while (i < rows.length && rows[i].port === port && rows[i].isSeaDay === isSea) {
+      i++;
+    }
+    const end = i - 1;
+    const runLength = end - start + 1;
+
+    if (runLength >= 2 && !isSea) {
+      const first = rows[start];
+      // Reclassify first single-time as arrival for multi-day same-port stays.
+      if (!first.arrival && first.departure) {
+        first.arrival = first.departure;
+        delete first.departure;
+      }
+    }
+  }
 
   return rows;
 }
@@ -336,8 +370,8 @@ export async function scrapeNclOfficialSite(
     if (filterLower && shipTitle.toLowerCase() !== filterLower) continue;
 
     const itineraryName =
-      detail.itinerary.titleData.shortTitle?.trim() ||
       detail.itinerary.titleData.title?.trim() ||
+      detail.itinerary.titleData.seoTitle?.trim() ||
       `${row.duration}-Day Cruise`;
 
     const durationDays =
