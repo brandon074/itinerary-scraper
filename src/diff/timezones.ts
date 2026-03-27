@@ -21,6 +21,7 @@ const PORT_TIMEZONES = new Map<string, string>([
   ["norfolk va", "America/New_York"],
   ["baltimore", "America/New_York"],
   ["new york", "America/New_York"],
+  ["new york city", "America/New_York"],
   ["manhattan", "America/New_York"],
   ["tampa", "America/New_York"],
   ["cape liberty", "America/New_York"],
@@ -28,6 +29,7 @@ const PORT_TIMEZONES = new Map<string, string>([
   ["portland", "America/New_York"],
   ["boston", "America/New_York"],
   ["key west", "America/New_York"],
+  ["orlando", "America/New_York"],
   ["philadelphia", "America/New_York"],
   ["bar harbor", "America/New_York"],
   ["eastport me", "America/New_York"],
@@ -57,9 +59,13 @@ const PORT_TIMEZONES = new Map<string, string>([
   ["nawiliwili", "Pacific/Honolulu"],
   ["hilo", "Pacific/Honolulu"],
   ["kailua-kona", "Pacific/Honolulu"],
+  ["kona", "Pacific/Honolulu"],
 
   // ─── Alaska ─────────────────────────────────────────────────────
   ["juneau", "America/Anchorage"],
+  ["anchorage", "America/Anchorage"],
+  ["fairbanks", "America/Anchorage"],
+  ["homer", "America/Anchorage"],
   ["ketchikan", "America/Sitka"],
   ["skagway", "America/Anchorage"],
   ["sitka", "America/Sitka"],
@@ -86,6 +92,7 @@ const PORT_TIMEZONES = new Map<string, string>([
 
   // ─── Caribbean ──────────────────────────────────────────────────
   ["nassau", "America/Nassau"],
+  ["grand bahama island", "America/Nassau"],
   ["celebration key", "America/Nassau"],
   ["half moon cay", "America/Nassau"],
   ["princess cays", "America/Nassau"],
@@ -146,6 +153,7 @@ const PORT_TIMEZONES = new Map<string, string>([
   // ─── Mexico (Pacific side) ──────────────────────────────────────
   ["cabo san lucas", "America/Mazatlan"],
   ["mazatlan", "America/Mazatlan"],
+  ["mazatlán", "America/Mazatlan"],
   ["puerto vallarta", "America/Mexico_City"],
   ["ensenada", "America/Tijuana"],
   ["la paz", "America/Mazatlan"],
@@ -169,12 +177,14 @@ const PORT_TIMEZONES = new Map<string, string>([
 
   // ─── Central America ────────────────────────────────────────────
   ["roatan", "America/Tegucigalpa"],
+  ["roatán", "America/Tegucigalpa"],
   ["roatan island", "America/Tegucigalpa"],
   ["mahogany bay", "America/Tegucigalpa"], // Mahogany Bay is on Roatan
   ["belize city", "America/Belize"],
   ["belize", "America/Belize"],
   ["harvest caye", "America/Belize"],
   ["colon", "America/Panama"],
+  ["colón", "America/Panama"],
   ["cartagena", "America/Bogota"],
   ["puerto limon", "America/Costa_Rica"],
   ["limon", "America/Costa_Rica"],
@@ -240,6 +250,7 @@ const PORT_TIMEZONES = new Map<string, string>([
   ["charlottetown", "America/Halifax"],
   ["corner brook", "America/St_Johns"],
   ["quebec city", "America/Toronto"],
+  ["québec city", "America/Toronto"],
   ["montreal", "America/Toronto"],
   ["prince edward island", "America/Halifax"],
   ["st anthony nl", "America/St_Johns"],
@@ -370,12 +381,21 @@ const PORT_TIMEZONES = new Map<string, string>([
 
   // ─── Iberian Peninsula ──────────────────────────────────────────
   ["lisbon", "Europe/Lisbon"],
+  ["london", "Europe/London"],
   ["oporto", "Europe/Lisbon"],
+  ["porto", "Europe/Lisbon"],
   ["portimao", "Europe/Lisbon"],
   ["cadiz", "Europe/Madrid"],
   ["malaga", "Europe/Madrid"],
   ["alicante", "Europe/Madrid"],
   ["barcelona", "Europe/Madrid"],
+  ["madrid", "Europe/Madrid"],
+  ["seville", "Europe/Madrid"],
+  ["la coruña", "Europe/Madrid"],
+  ["gijón", "Europe/Madrid"],
+  ["málaga", "Europe/Madrid"],
+  ["portimão", "Europe/Lisbon"],
+  ["leixões", "Europe/Lisbon"],
   ["palma de mallorca", "Europe/Madrid"],
   ["vigo", "Europe/Madrid"],
   ["bilbao", "Europe/Madrid"],
@@ -416,6 +436,8 @@ const PORT_TIMEZONES = new Map<string, string>([
   ["le verdon", "Europe/Paris"],
   ["le verdon-sur-mer", "Europe/Paris"],
   ["civitavecchia", "Europe/Rome"],
+  ["rome", "Europe/Rome"],
+  ["olympia", "Europe/Athens"],
   ["naples", "Europe/Rome"],
   ["venice", "Europe/Rome"],
   ["genoa", "Europe/Rome"],
@@ -472,8 +494,10 @@ const PORT_TIMEZONES = new Map<string, string>([
   ["izmir", "Europe/Istanbul"],
   ["bodrum", "Europe/Istanbul"],
   ["valletta", "Europe/Malta"],
+  ["malta", "Europe/Malta"],
   ["la goulette", "Africa/Tunis"],
   ["melilla", "Africa/Ceuta"],
+  ["melillia", "Africa/Ceuta"],
 
   // ─── Australia ──────────────────────────────────────────────────
   // Note: "sydney" is ambiguous — but bare "Sydney" defaults to Australia
@@ -505,6 +529,7 @@ const PORT_TIMEZONES = new Map<string, string>([
 
   // ─── New Zealand ────────────────────────────────────────────────
   ["auckland", "Pacific/Auckland"],
+  ["timaru", "Pacific/Auckland"],
   ["tauranga", "Pacific/Auckland"],
   ["napier", "Pacific/Auckland"],
   ["wellington", "Pacific/Auckland"],
@@ -525,6 +550,8 @@ const PORT_TIMEZONES = new Map<string, string>([
   ["santo", "Pacific/Efate"],
   ["mystery island", "Pacific/Efate"],
   ["noumea", "Pacific/Noumea"],
+  ["nouméa", "Pacific/Noumea"],
+  ["denarau", "Pacific/Fiji"],
   ["lifou", "Pacific/Noumea"],
   ["suva", "Pacific/Fiji"],
   ["lautoka", "Pacific/Fiji"],
@@ -545,6 +572,7 @@ const PORT_TIMEZONES = new Map<string, string>([
   ["singapore", "Asia/Singapore"],
   ["hong kong", "Asia/Hong_Kong"],
   ["tokyo", "Asia/Tokyo"],
+  ["kyoto", "Asia/Tokyo"],
   ["aomori city", "Asia/Tokyo"],
   ["aomori", "Asia/Tokyo"],
   ["akita city", "Asia/Tokyo"],
@@ -577,10 +605,12 @@ const PORT_TIMEZONES = new Map<string, string>([
   ["yatsushiro-kumamoto city", "Asia/Tokyo"],
   ["busan", "Asia/Seoul"],
   ["incheon", "Asia/Seoul"],
+  ["seoul", "Asia/Seoul"],
   ["jeju island", "Asia/Seoul"],
   ["jeju", "Asia/Seoul"],
   ["shanghai", "Asia/Shanghai"],
   ["keelung", "Asia/Taipei"],
+  ["taipei", "Asia/Taipei"],
   ["ho chi minh city", "Asia/Ho_Chi_Minh"],
   ["saigon", "Asia/Ho_Chi_Minh"],
   ["da nang", "Asia/Ho_Chi_Minh"],
@@ -599,6 +629,8 @@ const PORT_TIMEZONES = new Map<string, string>([
   ["muara", "Asia/Brunei"],
   ["bandar seri begawan", "Asia/Brunei"],
   ["coron", "Asia/Manila"],
+  ["boracay", "Asia/Manila"],
+  ["chan may", "Asia/Ho_Chi_Minh"],
   ["boracay island philippines", "Asia/Manila"],
   ["busuanga island philippines", "Asia/Manila"],
   ["puerto princesa", "Asia/Manila"],
@@ -656,8 +688,12 @@ const PORT_TIMEZONES = new Map<string, string>([
   // ─── Private Island / Branded Destinations ───────────────────────
   ["msc ocean cay", "America/Nassau"],
   ["fort-de-france", "America/Martinique"],
+  ["martinique", "America/Martinique"],
   ["pointe-a-pitre", "America/Guadeloupe"],
+  ["curaçao", "America/Curacao"],
+  ["limón", "America/Costa_Rica"],
   ["saint vincent island", "America/St_Vincent"],
+  ["kingstown", "America/St_Vincent"],
 
   // ─── Dry Dock / Special ─────────────────────────────────────────
   ["dry dock (cadiz)", "Europe/Madrid"],
@@ -684,6 +720,44 @@ const FULL_NAME_OVERRIDES = new Map<string, string>([
   ["douglas, isle of man, uk", "Europe/London"],
   ["relaxaway, half moon cay", "America/Nassau"],
   ["newport, ri", "America/New_York"],
+  ["quebec city, canada", "America/Toronto"],
+  ["relaxaway, half moon cay™", "America/Nassau"],
+  ["nāwiliwili, kaua`i", "Pacific/Honolulu"],
+  ["newport, rhode island", "America/New_York"],
+  ["portland, england", "Europe/London"],
+  ["newcastle, australia", "Australia/Sydney"],
+  ["douglas, isle of man", "Europe/London"],
+  ["berlin (rostock), germany", "Europe/Berlin"],
+  ["berlin (warnemünde), germany", "Europe/Berlin"],
+  ["brussels / bruges (zeebrugge), belgium", "Europe/Brussels"],
+  ["bordeaux (le verdon), france", "Europe/Paris"],
+  ["colón (panama canal)", "America/Panama"],
+  ["cork (cobh), ireland", "Europe/Dublin"],
+  ["cork (ringaskiddy), ireland", "Europe/Dublin"],
+  ["florence/pisa (livorno), italy", "Europe/Rome"],
+  ["glasgow (greenock), scotland", "Europe/London"],
+  ["inverness (invergordon), scotland", "Europe/London"],
+  ["isla tropicale, roatan", "America/Tegucigalpa"],
+  ["kyoto (kobe), japan", "Asia/Tokyo"],
+  ["kyoto (osaka), japan", "Asia/Tokyo"],
+  ["london (dover), united kingdom", "Europe/London"],
+  ["london (southampton), united kingdom", "Europe/London"],
+  ["london (tilbury), england", "Europe/London"],
+  ["newcastle (tyne), england", "Europe/London"],
+  ["marlborough (picton), new zealand", "Pacific/Auckland"],
+  ["miyakojima (okinawa), japan", "Asia/Tokyo"],
+  ["mount fuji (shimizu), japan", "Asia/Tokyo"],
+  ["hanoi (ha long bay), vietnam", "Asia/Ho_Chi_Minh"],
+  ["provence (marseille), france", "Europe/Paris"],
+  ["palma (majorca), spain", "Europe/Madrid"],
+  ["paris (le havre), france", "Europe/Paris"],
+  ["punta cana (la romana), dominican republic", "America/Santo_Domingo"],
+  ["roatán (bay islands), honduras", "America/Tegucigalpa"],
+  ["rome (civitavecchia), italy", "Europe/Rome"],
+  ["seoul (incheon), south korea", "Asia/Seoul"],
+  ["seville (cadiz), spain", "Europe/Madrid"],
+  ["taipei (keelung), taiwan", "Asia/Taipei"],
+  ["orlando (port canaveral), florida", "America/New_York"],
 ]);
 
 const DEFAULT_TIMEZONE = "America/New_York";
@@ -804,11 +878,29 @@ export function portTimezone(portName: string): string {
     city.includes("international date line") ||
     city.includes("crossing the equator") ||
     city.includes("cross international") ||
+    city.includes("endicott arm") ||
     city.includes("messina strait") ||
     city.includes("coastal cruising") ||
     city.includes("norwegian fjords cruising") ||
     city.includes("flight") ||
     city.includes("ship meetup")
+    || city.startsWith("day ")
+    || city.includes("arrival")
+    || city.includes("transfer")
+    || city.includes("return home")
+    || city.includes("sightseeing")
+    || city.includes("arrive hotel")
+    || city.includes("city tour")
+    || city.includes("check out")
+    || city.includes("embarkation")
+    || city.includes("departure")
+    || city.includes("tour")
+    || city.includes("plantation")
+    || city.includes("museum")
+    || city.includes("zoo")
+    || city.includes("air arrival")
+    || city === "denali"
+    || city.includes("/")
   ) {
     return DEFAULT_TIMEZONE;
   }

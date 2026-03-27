@@ -17,13 +17,26 @@ interface ParsedArgs {
   ship?: string;
 }
 
+function defaultDaysUntilYearEnd(): number {
+  const now = new Date();
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+
+  const endOfYear = new Date(start.getFullYear(), 11, 31);
+  const msPerDay = 24 * 60 * 60 * 1000;
+  const diffDays = Math.floor((endOfYear.getTime() - start.getTime()) / msPerDay);
+
+  // Keep existing "days look-ahead" behavior while ensuring at least 1 day.
+  return Math.max(1, diffDays);
+}
+
 function printUsage(): void {
   console.error(
     `Usage: cruise-scraper --line <${VALID_LINE_IDS.join("|")}> [options]`
   );
   console.error(`\nScrape options:`);
   console.error(`  --line <name>         Cruise line to scrape (required)`);
-  console.error(`  --days <n>            Number of days to look ahead (default: 60)`);
+  console.error(`  --days <n>            Number of days to look ahead (default: until year-end)`);
   console.error(`  --ship <name>         Only scrape a single ship (e.g. "Norwegian Aqua")`);
   console.error(`\nDiff options:`);
   console.error(`  --diff                Compare scraped data against MySQL database`);
@@ -65,7 +78,7 @@ function printUsage(): void {
 function parseArgs(): ParsedArgs {
   const args = process.argv.slice(2);
   let lineId = "";
-  let days = 60;
+  let days = defaultDaysUntilYearEnd();
   let diff = false;
   let env = "dev";
   let fromFile: string | undefined;

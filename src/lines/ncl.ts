@@ -38,7 +38,8 @@ export const nclConfig: CruiseLineConfig = {
     "NCL Sun": "Norwegian Sun",
     "NCL Viva": "Norwegian Viva",
   },
-  itineraryNameOverride: "Cruise",
+  // Official ncl.com data includes real itinerary titles (shortTitle).
+  itineraryNameOverride: null,
   additionalShips: [],
   outputFilename: "ncl-sailings.json",
 };

@@ -9,6 +9,8 @@ import type {
   ItineraryPortMap,
   CruiseLineConfig,
 } from "./types";
+import { scrapeNclOfficialSite } from "./ncl-site-scraper";
+import { scrapeCarnivalOfficialSite } from "./carnival-site-scraper";
 
 const logger = pino({ level: process.env.LOG_LEVEL ?? "info" });
 
@@ -1788,6 +1790,13 @@ export async function scrapeAll(
   days: number = 60,
   shipFilter?: string
 ): Promise<ScrapeResult> {
+  if (config.id === "ncl") {
+    return scrapeNclOfficialSite(config, days, shipFilter);
+  }
+  if (config.id === "carnival") {
+    return scrapeCarnivalOfficialSite(config, days, shipFilter);
+  }
+
   const now = new Date();
   const windowStart = new Date(now);
   windowStart.setHours(0, 0, 0, 0);
