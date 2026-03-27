@@ -3,3 +3,4 @@ dist/
 *.json
 !package.json
 !tsconfig.json
+*.txt
