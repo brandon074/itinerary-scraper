@@ -647,6 +647,7 @@ const PORT_TIMEZONES = new Map<string, string>([
 
   // ─── Indian Ocean ──────────────────────────────────────────────
   ["male", "Indian/Maldives"],
+  ["malé", "Indian/Maldives"],
   ["port victoria (mahe)", "Indian/Mahe"],
   ["port victoria", "Indian/Mahe"],
   ["mahe island seychelles", "Indian/Mahe"],

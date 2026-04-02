@@ -4,7 +4,19 @@ import {
   GetSecretValueCommand,
 } from "@aws-sdk/client-secrets-manager";
 import { fromSSO } from "@aws-sdk/credential-provider-sso";
-import type { DbConfig, DbShip, DbSailing, DbPortCall, SailingTimeUpdate, PortCallTimeUpdate, PortCallNameUpdate, SailingTitleUpdate } from "./types";
+import type {
+  DbConfig,
+  DbShip,
+  DbSailing,
+  DbPortCall,
+  SailingTimeUpdate,
+  PortCallTimeUpdate,
+  PortCallNameUpdate,
+  PortCallReplacementUpdate,
+  NewSailingCreateUpdate,
+  RemovedSailingDeleteUpdate,
+  SailingTitleUpdate,
+} from "./types";
 
 // ─── AWS Secrets Manager ────────────────────────────────────────────
 
@@ -256,7 +268,8 @@ async function loadSailings(
 
 /**
  * Load port calls for a set of sailing IDs.
- * Filters out activity rows (both startDateTime and endDateTime NULL).
+ * Includes land/cruisetour legs with NULL start/end (needed for diff matching).
+ * Order by idTopicItem so itinerary sequence is stable when datetimes are NULL.
  */
 async function loadPortCalls(
   conn: mysql.Connection,
@@ -270,8 +283,7 @@ async function loadPortCalls(
     `SELECT idTopicItem, idTopic, title, startDateTime, endDateTime
      FROM TopicItem
      WHERE idTopic IN (${placeholders})
-       AND (startDateTime IS NOT NULL OR endDateTime IS NOT NULL)
-     ORDER BY idTopic, startDateTime`,
+     ORDER BY idTopic, idTopicItem`,
     topicIds
   );
   return rows.map((r) => ({
@@ -332,6 +344,17 @@ export async function loadDbData(
 
 // ─── Apply: write time changes back to DB ───────────────────────────
 
+function logApplyProgress(phase: string, index: number, total: number): void {
+  if (
+    index === 1 ||
+    index === total ||
+    total <= 20 ||
+    index % 25 === 0
+  ) {
+    console.log(`[apply:${phase}] ${index}/${total}`);
+  }
+}
+
 /**
  * Apply sailing time updates to the database.
  *
@@ -364,6 +387,14 @@ export async function applySailingTimeUpdates(
       if (update.endDateTime) {
         setClauses.push("endDateTime = ?");
         params.push(formatMySqlDateTime(update.endDateTime));
+      }
+      if (update.startLocation !== undefined) {
+        setClauses.push("startLocation = ?");
+        params.push(update.startLocation);
+      }
+      if (update.endLocation !== undefined) {
+        setClauses.push("endLocation = ?");
+        params.push(update.endLocation);
       }
 
       if (setClauses.length === 0) continue;
@@ -481,6 +512,221 @@ export async function applyPortCallNameUpdates(
 }
 
 /**
+ * Rebuild all TopicItem rows for matched sailings that need port sync.
+ *
+ * For each sailing (Topic):
+ *  1) Delete all existing TopicItem rows for the topic
+ *  2) Ensure a TopicEntity exists for each port title (create if missing)
+ *  3) Insert new TopicItem rows using scraped ports with mapped idTopicEntity
+ *
+ * Returns the number of sailings fully replaced.
+ */
+export async function applyPortCallReplacements(
+  config: DbConfig,
+  updates: PortCallReplacementUpdate[]
+): Promise<number> {
+  if (updates.length === 0) return 0;
+
+  const conn = await connect(config);
+  let totalReplaced = 0;
+
+  try {
+    await conn.beginTransaction();
+
+    for (let idx = 0; idx < updates.length; idx++) {
+      const update = updates[idx];
+      logApplyProgress("ports", idx + 1, updates.length);
+      const portEntityType = await resolvePortEntityType(conn, update.idTopic);
+      const counters = new Map<string, number>();
+
+      await conn.execute(
+        "DELETE FROM TopicItem WHERE idTopic = ?",
+        [update.idTopic]
+      );
+
+      for (let i = 0; i < update.ports.length; i++) {
+        const port = update.ports[i];
+        const baseTagId = await getOrCreateBasePortTagId(conn, port.title);
+        const idTopicEntity = await getOrCreatePortTopicEntity(
+          conn,
+          portEntityType,
+          port.title,
+          baseTagId
+        );
+        const hasDuplicate = update.ports.some((p, idx) => idx !== i && p.title === port.title);
+        const idTag = await resolvePortItemTagId(conn, port.title, hasDuplicate, counters);
+
+        await conn.execute(
+          `INSERT INTO TopicItem
+             (idTopic, idTopicEntity, title, startDateTime, endDateTime, idTag, completed, created)
+           VALUES
+             (?, ?, ?, ?, ?, ?, 0, NOW())`,
+          [
+            update.idTopic,
+            idTopicEntity,
+            port.title,
+            port.startDateTime ? formatMySqlDateTime(port.startDateTime) : null,
+            port.endDateTime ? formatMySqlDateTime(port.endDateTime) : null,
+            idTag,
+          ]
+        );
+      }
+
+      totalReplaced++;
+    }
+
+    await conn.commit();
+    return totalReplaced;
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    await conn.end();
+  }
+}
+
+/**
+ * Create new master sailings (Topic) and their port calls (TopicItem) from
+ * scraped data, following the same TopicEntity/Tag sync style as port rebuilds.
+ *
+ * Returns number of sailings created.
+ */
+export async function applyNewSailingCreates(
+  config: DbConfig,
+  updates: NewSailingCreateUpdate[]
+): Promise<number> {
+  if (updates.length === 0) return 0;
+
+  const conn = await connect(config);
+  let totalCreated = 0;
+
+  try {
+    await conn.beginTransaction();
+    const portEntityType = await resolveDefaultPortEntityType(conn);
+
+    for (let idx = 0; idx < updates.length; idx++) {
+      const update = updates[idx];
+      logApplyProgress("new", idx + 1, updates.length);
+      const shipEntityId = await getOrCreateShipTopicEntity(conn, update.shipName);
+
+      const [topicInsert] = await conn.execute<mysql.ResultSetHeader>(
+        `INSERT INTO Topic
+           (ownedBy, idTopicEntity, title, startDateTime, endDateTime, startLocation, endLocation, completed, created, externalID)
+         VALUES
+           (0, ?, ?, ?, ?, ?, ?, 0, NOW(), ?)`,
+        [
+          shipEntityId,
+          update.title,
+          formatMySqlDateTime(update.startDateTime),
+          formatMySqlDateTime(update.endDateTime),
+          update.startLocation,
+          update.endLocation,
+          update.externalID ?? null,
+        ]
+      );
+
+      const idTopic = topicInsert.insertId;
+      const counters = new Map<string, number>();
+
+      for (let i = 0; i < update.ports.length; i++) {
+        const port = update.ports[i];
+        const baseTagId = await getOrCreateBasePortTagId(conn, port.title);
+        const idTopicEntity = await getOrCreatePortTopicEntity(
+          conn,
+          portEntityType,
+          port.title,
+          baseTagId
+        );
+        const hasDuplicate = update.ports.some((p, idx) => idx !== i && p.title === port.title);
+        const idTag = await resolvePortItemTagId(conn, port.title, hasDuplicate, counters);
+
+        await conn.execute(
+          `INSERT INTO TopicItem
+             (idTopic, idTopicEntity, title, startDateTime, endDateTime, idTag, completed, created)
+           VALUES
+             (?, ?, ?, ?, ?, ?, 0, NOW())`,
+          [
+            idTopic,
+            idTopicEntity,
+            port.title,
+            port.startDateTime ? formatMySqlDateTime(port.startDateTime) : null,
+            port.endDateTime ? formatMySqlDateTime(port.endDateTime) : null,
+            idTag,
+          ]
+        );
+      }
+
+      totalCreated++;
+    }
+
+    await conn.commit();
+    return totalCreated;
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    await conn.end();
+  }
+}
+
+/**
+ * Delete obsolete sailings from Topic along with their TopicItem rows.
+ * Also deletes child/user topics linked via idSourceTopic and their TopicItems.
+ *
+ * Returns number of master sailings deleted.
+ */
+export async function applyRemovedSailingDeletes(
+  config: DbConfig,
+  updates: RemovedSailingDeleteUpdate[]
+): Promise<number> {
+  if (updates.length === 0) return 0;
+
+  const conn = await connect(config);
+  let totalDeleted = 0;
+
+  try {
+    await conn.beginTransaction();
+
+    for (let idx = 0; idx < updates.length; idx++) {
+      const update = updates[idx];
+      logApplyProgress("remove", idx + 1, updates.length);
+      const [childRows] = await conn.execute<mysql.RowDataPacket[]>(
+        "SELECT idTopic FROM Topic WHERE idSourceTopic = ?",
+        [update.idTopic]
+      );
+      const childTopicIds = childRows.map((r) => r.idTopic as number);
+
+      if (childTopicIds.length > 0) {
+        const placeholders = childTopicIds.map(() => "?").join(",");
+        await conn.execute(
+          `DELETE FROM TopicItem WHERE idTopic IN (${placeholders})`,
+          childTopicIds
+        );
+        await conn.execute(
+          `DELETE FROM Topic WHERE idTopic IN (${placeholders})`,
+          childTopicIds
+        );
+      }
+
+      await conn.execute("DELETE FROM TopicItem WHERE idTopic = ?", [update.idTopic]);
+      const [result] = await conn.execute<mysql.ResultSetHeader>(
+        "DELETE FROM Topic WHERE idTopic = ?",
+        [update.idTopic]
+      );
+      totalDeleted += result.affectedRows;
+    }
+
+    await conn.commit();
+    return totalDeleted;
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    await conn.end();
+  }
+}
+
+/**
  * Apply sailing title updates to the database.
  *
  * Updates Topic.title for each sailing identified by its idTopic.
@@ -524,4 +770,156 @@ function formatMySqlDateTime(d: Date): string {
     `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ` +
     `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`
   );
+}
+
+async function resolvePortEntityType(
+  conn: mysql.Connection,
+  idTopic: number
+): Promise<number> {
+  // Use an existing TopicItem->TopicEntity type from the same topic when possible.
+  const [rows] = await conn.execute<mysql.RowDataPacket[]>(
+    `SELECT te.type
+       FROM TopicItem ti
+       JOIN TopicEntity te ON te.id = ti.idTopicEntity
+      WHERE ti.idTopic = ?
+      LIMIT 1`,
+    [idTopic]
+  );
+  if (rows.length > 0 && rows[0].type != null) {
+    return rows[0].type as number;
+  }
+
+  // Fallback to common convention where ship entities are type=0 and port entities are non-zero.
+  const [fallback] = await conn.execute<mysql.RowDataPacket[]>(
+    "SELECT MIN(type) AS t FROM TopicEntity WHERE type <> 0"
+  );
+  if (fallback.length > 0 && fallback[0].t != null) {
+    return fallback[0].t as number;
+  }
+
+  // Last resort; most schemas use 1 for port entities.
+  return 1;
+}
+
+async function resolveDefaultPortEntityType(
+  conn: mysql.Connection
+): Promise<number> {
+  const [fallback] = await conn.execute<mysql.RowDataPacket[]>(
+    "SELECT MIN(type) AS t FROM TopicEntity WHERE type <> 0"
+  );
+  if (fallback.length > 0 && fallback[0].t != null) {
+    return fallback[0].t as number;
+  }
+  return 1;
+}
+
+async function getOrCreateShipTopicEntity(
+  conn: mysql.Connection,
+  shipName: string
+): Promise<number> {
+  const [existing] = await conn.execute<mysql.RowDataPacket[]>(
+    "SELECT id FROM TopicEntity WHERE type = 0 AND title = ? LIMIT 1",
+    [shipName]
+  );
+  if (existing.length > 0) {
+    return existing[0].id as number;
+  }
+
+  const [insertResult] = await conn.execute<mysql.ResultSetHeader>(
+    "INSERT INTO TopicEntity (type, title) VALUES (0, ?)",
+    [shipName]
+  );
+  return insertResult.insertId;
+}
+
+async function getOrCreatePortTopicEntity(
+  conn: mysql.Connection,
+  type: number,
+  title: string,
+  idTag: number
+): Promise<number> {
+  // PHP parity: TopicEntity is keyed by type + title + idTag.
+  const [existing] = await conn.execute<mysql.RowDataPacket[]>(
+    "SELECT id FROM TopicEntity WHERE type = ? AND title = ? AND idTag = ? LIMIT 1",
+    [type, title, idTag]
+  );
+  if (existing.length > 0) {
+    return existing[0].id as number;
+  }
+
+  // Fallback for legacy rows that may exist without idTag set.
+  const [legacy] = await conn.execute<mysql.RowDataPacket[]>(
+    "SELECT id FROM TopicEntity WHERE type = ? AND title = ? LIMIT 1",
+    [type, title]
+  );
+  if (legacy.length > 0) {
+    return legacy[0].id as number;
+  }
+
+  const [insertResult] = await conn.execute<mysql.ResultSetHeader>(
+    "INSERT INTO TopicEntity (type, title, idTag) VALUES (?, ?, ?)",
+    [type, title, idTag]
+  );
+  return insertResult.insertId;
+}
+
+const TAG_STRIP_CHARS = /["\s'`~!$%^&*()\-_\+=\{\}\[\];:,.<>|\/\\?]/g;
+const TAG_RAW_STRIP_CHARS = /["]/g;
+
+function makeTagText(portTitle: string): string {
+  return `@@event${portTitle.toLowerCase().replace(TAG_STRIP_CHARS, "").trim()}`;
+}
+
+function makeTagRaw(portTitle: string): string {
+  return `@@event-${portTitle.replace(TAG_RAW_STRIP_CHARS, "").trim()}`;
+}
+
+async function getOrCreateTagId(
+  conn: mysql.Connection,
+  tagText: string,
+  tagRaw: string
+): Promise<number> {
+  const [existing] = await conn.execute<mysql.RowDataPacket[]>(
+    "SELECT idTag FROM Tags WHERE tagType = 'Tag' AND tagText = ? LIMIT 1",
+    [tagText]
+  );
+  if (existing.length > 0) {
+    return existing[0].idTag as number;
+  }
+
+  const [insertResult] = await conn.execute<mysql.ResultSetHeader>(
+    "INSERT INTO Tags (tagType, tagText, tagRaw, createdBy, created) VALUES ('Tag', ?, ?, 0, NOW())",
+    [tagText, tagRaw]
+  );
+  return insertResult.insertId;
+}
+
+async function resolvePortItemTagId(
+  conn: mysql.Connection,
+  portTitle: string,
+  hasDuplicate: boolean,
+  counters: Map<string, number>
+): Promise<number | null> {
+  const baseText = makeTagText(portTitle);
+  const baseRaw = makeTagRaw(portTitle);
+
+  // Keep PHP behavior: non-duplicate rows use NULL idTag.
+  if (!hasDuplicate) {
+    return null;
+  }
+
+  const next = (counters.get(portTitle) ?? 0) + 1;
+  counters.set(portTitle, next);
+  const tagText = `${baseText}${next}`;
+  const tagRaw = `${baseRaw}${next}`;
+  return getOrCreateTagId(conn, tagText, tagRaw);
+}
+
+async function getOrCreateBasePortTagId(
+  conn: mysql.Connection,
+  portTitle: string
+): Promise<number> {
+  const tagText = makeTagText(portTitle);
+  const tagRaw = makeTagRaw(portTitle);
+  return getOrCreateTagId(conn, tagText, tagRaw);
 }

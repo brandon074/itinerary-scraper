@@ -13,6 +13,8 @@ interface ParsedArgs {
   json: boolean;
   noColor: boolean;
   outFile?: string;
+  /** Scrape mode only: write JSON to this path instead of config.outputFilename */
+  scrapeOutput?: string;
   apply: boolean;
   ship?: string;
 }
@@ -38,6 +40,7 @@ function printUsage(): void {
   console.error(`  --line <name>         Cruise line to scrape (required)`);
   console.error(`  --days <n>            Number of days to look ahead (default: until year-end)`);
   console.error(`  --ship <name>         Only scrape a single ship (e.g. "Norwegian Aqua")`);
+  console.error(`  --scrape-output <path>  Save scrape JSON to this file (default: <line>-sailings.json)`);
   console.error(`\nDiff options:`);
   console.error(`  --diff                Compare scraped data against MySQL database`);
   console.error(`  --prod                Use prod database (default: dev)`);
@@ -85,6 +88,7 @@ function parseArgs(): ParsedArgs {
   let json = false;
   let noColor = false;
   let outFile: string | undefined;
+  let scrapeOutput: string | undefined;
   let apply = false;
   let ship: string | undefined;
 
@@ -117,6 +121,9 @@ function parseArgs(): ParsedArgs {
     } else if (args[i] === "--ship" && args[i + 1]) {
       ship = args[i + 1];
       i++;
+    } else if (args[i] === "--scrape-output" && args[i + 1]) {
+      scrapeOutput = args[i + 1];
+      i++;
     } else if (!args[i].startsWith("--")) {
       // Legacy: treat bare positional arg as days (backward compat)
       const parsed = parseInt(args[i], 10);
@@ -148,12 +155,35 @@ function parseArgs(): ParsedArgs {
   // --apply implies --diff
   if (apply) diff = true;
 
-  return { lineId, days, diff, env, fromFile, json, noColor, outFile, apply, ship };
+  return {
+    lineId,
+    days,
+    diff,
+    env,
+    fromFile,
+    json,
+    noColor,
+    outFile,
+    scrapeOutput,
+    apply,
+    ship,
+  };
 }
 
 async function main(): Promise<void> {
-  const { lineId, days, diff, env, fromFile, json, noColor, outFile, apply, ship } =
-    parseArgs();
+  const {
+    lineId,
+    days,
+    diff,
+    env,
+    fromFile,
+    json,
+    noColor,
+    outFile,
+    scrapeOutput,
+    apply,
+    ship,
+  } = parseArgs();
   const config = getCruiseLineConfig(lineId);
 
   // ── Diff mode ──
@@ -240,7 +270,9 @@ async function main(): Promise<void> {
   }
 
   // Save full results to JSON
-  const scrapeJsonPath = path.join(process.cwd(), config.outputFilename);
+  const scrapeJsonPath = scrapeOutput
+    ? path.resolve(process.cwd(), scrapeOutput)
+    : path.join(process.cwd(), config.outputFilename);
   fs.writeFileSync(scrapeJsonPath, JSON.stringify(result, null, 2));
   console.log(`\nFull results saved to: ${scrapeJsonPath}`);
 }

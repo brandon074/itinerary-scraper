@@ -23,7 +23,7 @@ export interface DbSailing {
   portCalls: DbPortCall[];
 }
 
-/** A port call record loaded from TopicItem (rows with at least one non-null datetime). */
+/** A port call record loaded from TopicItem (datetimes may both be NULL for land legs). */
 export interface DbPortCall {
   idTopicItem: number;
   idTopic: number;
@@ -51,6 +51,8 @@ export interface SailingTimeUpdate {
   departureDate: string;
   startDateTime?: Date; // new departure UTC datetime
   endDateTime?: Date;   // new return UTC datetime
+  startLocation?: string; // embark port
+  endLocation?: string; // debark port
   /** Human-readable description for logging. */
   description: string;
 }
@@ -77,6 +79,47 @@ export interface PortCallNameUpdate {
   oldName: string;   // current DB title
   newName: string;   // new name to write
   /** Human-readable description for logging. */
+  description: string;
+}
+
+/** A full TopicItem rebuild payload for one matched sailing (Topic). */
+export interface PortCallReplacementUpdate {
+  idTopic: number;
+  shipName: string;
+  departureDate: string;
+  ports: Array<{
+    title: string;
+    startDateTime: Date | null;
+    endDateTime: Date | null;
+  }>;
+  /** Human-readable description for logging. */
+  description: string;
+}
+
+/** Create a brand-new sailing Topic (plus TopicItems) from a scraped sailing. */
+export interface NewSailingCreateUpdate {
+  shipName: string;
+  departureDate: string;
+  title: string;
+  startDateTime: Date;
+  endDateTime: Date;
+  startLocation: string;
+  endLocation: string;
+  externalID?: string | null;
+  ports: Array<{
+    title: string;
+    startDateTime: Date | null;
+    endDateTime: Date | null;
+  }>;
+  /** Human-readable description for logging. */
+  description: string;
+}
+
+/** Delete an obsolete sailing Topic and its dependent rows. */
+export interface RemovedSailingDeleteUpdate {
+  idTopic: number;
+  shipName: string;
+  departureDate: string;
   description: string;
 }
 
@@ -121,6 +164,11 @@ export interface ChangedSailing {
   scrapedSailing: Sailing;
   fieldDiffs: FieldDiff[];
   portCallDiffs: PortCallDiff[];
+  /**
+   * `fuzzy_departure` when the DB row was found via ±1 day on embark date only
+   * (harder to trust; compare ship / dates / ports explicitly).
+   */
+  keyMatch?: "exact" | "fuzzy_departure";
 }
 
 /** A sailing found in the scrape but not in the DB. */
@@ -128,6 +176,7 @@ export interface NewSailing {
   shipName: string;
   departureDate: string;
   sailing: Sailing;
+  reason?: string;
 }
 
 /** A sailing found in the DB but not in the scrape window. */

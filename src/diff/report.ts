@@ -6,6 +6,8 @@ import type {
   FieldDiff,
   PortCallDiff,
 } from "./types";
+import { portTimezone } from "./timezones";
+import { utcToLocalDateStr } from "./utcToLocal";
 
 // ─── ANSI color helpers ─────────────────────────────────────────────
 
@@ -29,7 +31,25 @@ function sectionHeader(title: string, count: number): string {
 function formatFieldDiff(fd: FieldDiff, indent: string): string {
   const db = fd.dbValue ?? "(empty)";
   const scraped = fd.scrapedValue ?? "(empty)";
-  return `${indent}${fd.field}: ${c.red(String(db))} ${c.dim("\u2192")} ${c.green(String(scraped))}`;
+  const dbStr = String(db);
+  const scrapedStr = String(scraped);
+  const hasMultiline = dbStr.includes("\n") || scrapedStr.includes("\n");
+  if (hasMultiline) {
+    const blockIndent = indent + "  ";
+    const indentBlock = (s: string) =>
+      s
+        .split("\n")
+        .map((line) => `${blockIndent}${line}`)
+        .join("\n");
+    return [
+      `${indent}${fd.field}:`,
+      `${indent}  DB:`,
+      c.red(indentBlock(dbStr)),
+      `${indent}  Scrape:`,
+      c.green(indentBlock(scrapedStr)),
+    ].join("\n");
+  }
+  return `${indent}${fd.field}: ${c.red(dbStr)} ${c.dim("\u2192")} ${c.green(scrapedStr)}`;
 }
 
 function formatPortCallDiff(pcd: PortCallDiff, indent: string): string {
@@ -55,19 +75,30 @@ function formatPortCallDiff(pcd: PortCallDiff, indent: string): string {
 
 function formatNewSailing(ns: NewSailing): string {
   const s = ns.sailing;
-  return `  ${c.green("+")} ${s.shipName} | ${s.departureDate} | ${s.duration}-day ${s.itineraryName} from ${s.departurePort}`;
+  const line = `  ${c.green("+")} ${s.shipName} | ${s.departureDate} → ${s.returnDate} | ${s.itineraryName}`;
+  if (!ns.reason) return line;
+  return `${line}\n    ${c.dim("why new:")} ${c.dim(ns.reason)}`;
 }
 
 function formatRemovedSailing(rs: RemovedSailing): string {
   const ds = rs.dbSailing;
-  return `  ${c.red("-")} ${rs.shipName} | ${rs.departureDate} | ${ds.title}`;
+  const tz = portTimezone(ds.startLocation || "");
+  const dbReturnDate = utcToLocalDateStr(ds.endDateTime, tz);
+  return `  ${c.red("-")} ${rs.shipName} | ${rs.departureDate} → ${dbReturnDate} | ${ds.title}`;
 }
 
 function formatChangedSailing(cs: ChangedSailing): string {
   const lines: string[] = [];
+  const ret = cs.scrapedSailing.returnDate;
   lines.push(
-    `  ${c.yellow("~")} ${cs.shipName} | ${cs.departureDate}`
+    `  ${c.yellow("~")} ${cs.shipName} | ${cs.departureDate} → ${ret}`
   );
+
+  if (cs.keyMatch === "fuzzy_departure") {
+    lines.push(
+      `    ${c.yellow("Warning:")} ${c.dim("DB row matched with ±1 day on embark date; confirm ship, dates, and ports.")}`
+    );
+  }
 
   if (cs.fieldDiffs.length > 0) {
     lines.push(`    ${c.dim("Field changes:")}`);

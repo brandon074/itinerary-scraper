@@ -1,20 +1,20 @@
 /**
- * Norwegian Cruise Line — live itinerary scrape from ncl.com (US English).
+ * Norwegian Cruise Line — live scrape from the current vacations/vacation-builder stack.
  *
- * Uses two public sources (no login, no prices):
- *   1. GET /api/browse/v2/itineraries  — all itinerary codes + every sail date
- *   2. GET /cruises/{code}/schedule    — port names, times, ship name, title
+ * Sources:
+ * - /api/v2/vacations/search                      (default vacations catalog; subset of products)
+ * - /api/browse/v2/itineraries?pageSize=5000    (full itinerary-code index; merged so we do not miss codes)
+ * - /vacation-builder/api/itinerary/{code}      (itinerary metadata)
+ * - /vacation-builder/api/v2/itinerary/{code}/sailings?numberOfGuests=2
+ * - /vacation-builder/api/itinerary/{code}/package/{packageId}/events
  *
- * Port-time format on ncl.com (from <li class="c229_item"> blocks):
- *   "04:00 PM Embark"          → departure-only (Day 1)
- *   "08:00 AM - 05:00 PM"      → arrival–departure range
- *   "07:00 AM Disembark"       → arrival-only (last day)
- *   "08:00 AM Overnight"       → arrival-only (overnight stay)
- *   "04:00 PM"                 → departure-only (single-time row)
- *   (no time span)             → at-sea day
+ * Throttling / WAF (403 under load): tune with env:
+ *   NCL_SCRAPE_CONCURRENCY     parallel itinerary workers (default 3; was 6)
+ *   NCL_SCRAPE_BATCH_DELAY_MS  pause after each batch (default 600)
+ *   NCL_HTTP_MAX_RETRIES       extra attempts on 403/429/502/503 (default 2 → 3 tries)
+ *   NCL_HTTP_RETRY_BASE_MS     base backoff before retry (default 1200; exponential + jitter)
  */
 
-import * as cheerio from "cheerio";
 import { request } from "undici";
 import pino from "pino";
 import type { CruiseLineConfig, PortCall, Sailing, ScrapeResult } from "./types";
@@ -25,74 +25,235 @@ const USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const NCL_ORIGIN = "https://www.ncl.com";
+const VACATIONS_SEARCH = `${NCL_ORIGIN}/api/v2/vacations/search`;
 const BROWSE_ITINERARIES = `${NCL_ORIGIN}/api/browse/v2/itineraries?pageSize=5000`;
+const VB_API = `${NCL_ORIGIN}/vacation-builder/api`;
+const SEARCH_PAGE_SIZE = 200;
 
-const ITINERARY_DATE_TZ = "America/New_York";
-
-// ─── Browse API shape ───────────────────────────────────────────────────────
-
-interface BrowseItineraryRow {
-  codes: string[];
-  shipCode: string;
-  duration: number;
-  sailingDates: Array<{ start: number; end: number }>;
+function envInt(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const v = parseInt(raw, 10);
+  if (Number.isNaN(v)) return fallback;
+  return Math.min(max, Math.max(min, v));
 }
 
-// ─── Schedule page — JSON blob (ship/title/port list) ───────────────────────
+/** Parallel vacation-builder fetches — lower reduces 403 from edge rate limits. */
+const NCL_SCRAPE_CONCURRENCY = envInt("NCL_SCRAPE_CONCURRENCY", 3, 1, 16);
+const NCL_SCRAPE_BATCH_DELAY_MS = envInt("NCL_SCRAPE_BATCH_DELAY_MS", 600, 0, 120_000);
+const NCL_HTTP_MAX_RETRIES = envInt("NCL_HTTP_MAX_RETRIES", 2, 0, 8);
+const NCL_HTTP_RETRY_BASE_MS = envInt("NCL_HTTP_RETRY_BASE_MS", 1200, 200, 60_000);
 
-interface NclCompleteItinerary {
-  titleData: { title: string; shortTitle: string; seoTitle: string };
-  startingLocation: string;
-  ship: { code: string; title: string };
-  duration: { days: number };
-  portsData: {
-    portsOfCall: Array<{ code: string; title: string }>;
+/** Logged at end of scrape — high 403/429 or changing totals across runs ⇒ WAF / throttling / IP reputation. */
+export type NclEndpointKind =
+  | "vacations_search"
+  | "browse_itineraries"
+  | "vb_itinerary"
+  | "vb_sailings"
+  | "vb_package_events";
+
+export interface NclScrapeDiagnostics {
+  http: {
+    requestCount: number;
+    statusHistogram: Record<string, number>;
+    non200ByEndpoint: Partial<Record<NclEndpointKind, number>>;
+  };
+  catalog: {
+    vacationsRows: number;
+    vacationsUniqueCodes: number;
+    browseUniqueCodes: number;
+    mergedUniqueCodes: number;
+    vacationsSearchFailed: boolean;
+    browseFailed: boolean;
+  };
+  processing: {
+    codesNoItinerary: number;
+    codesNoShipName: number;
+    vbSailingsFetchFailed: number;
+    codesZeroSailingResults: number;
+    sailingPackagesOutsideWindow: number;
+    sailingPackagesNoDates: number;
+    packageEventsFetchFailed: number;
+    sailingsSkippedDuplicateFingerprint: number;
   };
 }
 
-interface RecentlyViewedPayload {
-  completeItinerary: NclCompleteItinerary;
+function emptyDiagnostics(): NclScrapeDiagnostics {
+  return {
+    http: {
+      requestCount: 0,
+      statusHistogram: {},
+      non200ByEndpoint: {},
+    },
+    catalog: {
+      vacationsRows: 0,
+      vacationsUniqueCodes: 0,
+      browseUniqueCodes: 0,
+      mergedUniqueCodes: 0,
+      vacationsSearchFailed: false,
+      browseFailed: false,
+    },
+    processing: {
+      codesNoItinerary: 0,
+      codesNoShipName: 0,
+      vbSailingsFetchFailed: 0,
+      codesZeroSailingResults: 0,
+      sailingPackagesOutsideWindow: 0,
+      sailingPackagesNoDates: 0,
+      packageEventsFetchFailed: 0,
+      sailingsSkippedDuplicateFingerprint: 0,
+    },
+  };
 }
 
-// ─── Schedule page — HTML port-call rows ────────────────────────────────────
-
-interface ParsedPortRow {
-  port: string;      // "Nassau, Bahamas" / "At Sea"
-  isSeaDay: boolean;
-  arrival?: string;  // "08:00" 24h
-  departure?: string;
+function logUrlSnippet(url: string): string {
+  try {
+    const u = new URL(url);
+    return `${u.pathname}${u.search ? u.search.slice(0, 80) : ""}`;
+  } catch {
+    return url.slice(0, 100);
+  }
 }
 
-// ─── Helpers ────────────────────────────────────────────────────────────────
+interface VacationsSearchResponse {
+  itineraries?: VacationsSearchItinerary[];
+  total?: number;
+}
+
+interface VacationsSearchItinerary {
+  code: string;
+  title?: string;
+  startingLocation?: string;
+  ship?: { code?: string; title?: string };
+  duration?: { days?: number };
+}
+
+/** Browse index row — only `codes` is required for merging the full code list. */
+interface BrowseItineraryRow {
+  codes: string[];
+}
+
+interface VbItinerary {
+  code: string;
+  title?: string | { full?: string; short?: string };
+  startingLocation?: string;
+  ship?: { code?: string; title?: string };
+  duration?: number | { days?: number };
+  portsOfCall?: Array<{ code?: string; title?: string }>;
+}
+
+interface VbItinerarySailingsResponse {
+  results?: Array<{
+    sailing?: {
+      packageId?: string;
+      vacationStartDate?: string;
+      vacationEndDate?: string;
+      sailStartDate?: string;
+      sailEndDate?: string;
+    };
+  }>;
+}
+
+interface VbPackageEventDay {
+  day?: number;
+  events?: Array<{
+    eventType?: string;
+    date?: string;
+    order?: number;
+    title?: string;
+  }>;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function msToYmd(ms: number): string {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: ITINERARY_DATE_TZ,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date(ms));
+/**
+ * Same-origin JSON calls from ncl.com often 403 without a browser-like Referer/Origin.
+ * Datacenter / cloud IPs may still get Akamai "Access Denied" — use a residential VPN/proxy if needed.
+ */
+function nclJsonHeaders(refererPath: string): Record<string, string> {
+  return {
+    "User-Agent": USER_AGENT,
+    Accept: "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    Referer: `${NCL_ORIGIN}${refererPath.startsWith("/") ? refererPath : `/${refererPath}`}`,
+    Origin: NCL_ORIGIN,
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
+  };
 }
 
-function addDays(iso: string, n: number): string {
-  const [y, m, d] = iso.split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+function isRetryableNclStatus(code: number): boolean {
+  return code === 403 || code === 429 || code === 502 || code === 503;
 }
 
-/** Convert "04:00 PM" → "16:00", "08:00 AM" → "08:00". */
-function to24h(raw: string): string {
-  const m = raw.trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
-  if (!m) return raw.trim();
-  let h = parseInt(m[1], 10);
-  const min = m[2];
-  const period = m[3].toUpperCase();
-  if (period === "PM" && h !== 12) h += 12;
-  if (period === "AM" && h === 12) h = 0;
-  return `${String(h).padStart(2, "0")}:${min}`;
+async function fetchNclJson<T>(
+  url: string,
+  refererPath: string,
+  kind: NclEndpointKind,
+  diag: NclScrapeDiagnostics
+): Promise<T> {
+  const maxAttempts = NCL_HTTP_MAX_RETRIES + 1;
+  let lastStatus = 0;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    diag.http.requestCount++;
+    const res = await request(url, {
+      headers: nclJsonHeaders(refererPath),
+    });
+    lastStatus = res.statusCode;
+    const sk = String(res.statusCode);
+    diag.http.statusHistogram[sk] = (diag.http.statusHistogram[sk] ?? 0) + 1;
+
+    if (res.statusCode === 200) {
+      return (await res.body.json()) as T;
+    }
+
+    // Drain body so the connection can be reused.
+    await res.body.text();
+
+    const willRetry =
+      attempt < maxAttempts - 1 && isRetryableNclStatus(res.statusCode);
+
+    if (res.statusCode === 403 || res.statusCode === 429) {
+      logger.warn(
+        {
+          kind,
+          status: res.statusCode,
+          path: logUrlSnippet(url),
+          attempt: attempt + 1,
+          maxAttempts,
+          willRetry,
+        },
+        "NCL HTTP 403/429 — WAF or rate limit; retrying with backoff if configured"
+      );
+    }
+
+    if (!willRetry) {
+      diag.http.non200ByEndpoint[kind] =
+        (diag.http.non200ByEndpoint[kind] ?? 0) + 1;
+      const hint =
+        res.statusCode === 403
+          ? " (403 often = IP blocked by WAF; lower NCL_SCRAPE_CONCURRENCY, increase delays, or use residential network/proxy)"
+          : "";
+      throw new Error(`HTTP ${res.statusCode} fetching ${url}${hint}`);
+    }
+
+    const backoff =
+      NCL_HTTP_RETRY_BASE_MS * Math.pow(2, attempt) +
+      Math.floor(Math.random() * 400);
+    logger.debug(
+      { kind, attempt: attempt + 1, backoffMs: backoff },
+      "NCL HTTP retry backoff"
+    );
+    await sleep(backoff);
+  }
+
+  diag.http.non200ByEndpoint[kind] =
+    (diag.http.non200ByEndpoint[kind] ?? 0) + 1;
+  throw new Error(`HTTP ${lastStatus} fetching ${url} (exhausted retries)`);
 }
 
 function normalizeShipTitle(name: string, config: CruiseLineConfig): string {
@@ -103,188 +264,235 @@ function normalizeShipTitle(name: string, config: CruiseLineConfig): string {
   return name;
 }
 
-// ─── HTML schedule parser ────────────────────────────────────────────────────
-
-/**
- * Parse the ordered port list with times from a /cruises/{code}/schedule page.
- *
- * Each port is an <li class="c229_item"> containing:
- *   - .e58_text > span          — port name (or "At Sea")
- *   - .c228_list_item           — time row (may use multiple spans, e.g. time + "Overnight")
- *
- * Time string formats:
- *   "04:00 PM Embark"           → departure only (day 1 / embarkation)
- *   "07:00 AM Disembark"        → arrival only   (last day / disembarkation)
- *   "08:00 AM - 05:00 PM"       → arrival - departure
- *   "08:00 AM - 05:00 PM  (Tender Port)" → same with note
- */
-function parseSchedulePortRows(html: string): ParsedPortRow[] {
-  const $ = cheerio.load(html);
-  const rows: ParsedPortRow[] = [];
-
-  $("li.c229_item").each((_, li) => {
-    const $li = $(li);
-
-    const portName = $li.find(".e58_text span, .e58_text").first().text().trim();
-    if (!portName) return;
-
-    const isSeaDay = portName.toLowerCase().includes("at sea") ||
-      portName.toLowerCase().includes("sea day") ||
-      portName.toLowerCase().includes("cruising");
-
-    // Use full text of the time row — "Overnight" is often in a sibling span, not the first one.
-    const timeRaw = $li
-      .find(".c228_list_item")
-      .first()
-      .text()
-      .replace(/\s+/g, " ")
-      .trim();
-
-    let arrival: string | undefined;
-    let departure: string | undefined;
-
-    if (timeRaw) {
-      // "HH:MM AM/PM - HH:MM AM/PM" → arrival–departure
-      const rangeMatch = timeRaw.match(
-        /^(\d{1,2}:\d{2}\s*[AP]M)\s*-\s*(\d{1,2}:\d{2}\s*[AP]M)/i
-      );
-      // "HH:MM AM/PM Embark" → departure only
-      const embarkMatch = timeRaw.match(/^(\d{1,2}:\d{2}\s*[AP]M)\s+Embark/i);
-      // "HH:MM AM/PM Disembark" → arrival only
-      const disembarkMatch = timeRaw.match(
-        /^(\d{1,2}:\d{2}\s*[AP]M)\s+Disembark/i
-      );
-      // "HH:MM AM/PM Overnight" → arrival only
-      const overnightMatch = timeRaw.match(
-        /^(\d{1,2}:\d{2}\s*[AP]M)\s+Overnight/i
-      );
-      // "HH:MM AM/PM" (standalone) → departure only
-      const singleTimeMatch = timeRaw.match(/^(\d{1,2}:\d{2}\s*[AP]M)$/i);
-
-      if (rangeMatch) {
-        arrival = to24h(rangeMatch[1]);
-        departure = to24h(rangeMatch[2]);
-      } else if (embarkMatch) {
-        departure = to24h(embarkMatch[1]);
-      } else if (disembarkMatch) {
-        arrival = to24h(disembarkMatch[1]);
-      } else if (overnightMatch) {
-        arrival = to24h(overnightMatch[1]);
-      } else if (/\bovernight\b/i.test(timeRaw)) {
-        // Time + Overnight split across nodes → full row still contains "overnight"
-        const firstTime = timeRaw.match(/(\d{1,2}:\d{2}\s*[AP]M)/i);
-        if (firstTime) arrival = to24h(firstTime[1]);
-      } else if (singleTimeMatch) {
-        departure = to24h(singleTimeMatch[1]);
-      }
-    }
-
-    rows.push({ port: portName, isSeaDay, arrival, departure });
-  });
-
-  // If the ship stays at the same port across consecutive days, NCL often shows
-  // a single time on day 1 (arrival) and a single time on the last day (departure),
-  // with blank time rows in between. Normalize that shape to match PortCall semantics.
-  for (let i = 0; i < rows.length; ) {
-    const start = i;
-    const port = rows[i].port;
-    const isSea = rows[i].isSeaDay;
-    i++;
-    while (i < rows.length && rows[i].port === port && rows[i].isSeaDay === isSea) {
-      i++;
-    }
-    const end = i - 1;
-    const runLength = end - start + 1;
-
-    if (runLength >= 2 && !isSea) {
-      const first = rows[start];
-      // Reclassify first single-time as arrival for multi-day same-port stays.
-      if (!first.arrival && first.departure) {
-        first.arrival = first.departure;
-        delete first.departure;
-      }
-    }
+function normalizeTitle(value: unknown): string {
+  if (!value) return "";
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "object") {
+    const obj = value as { full?: unknown; short?: unknown };
+    if (typeof obj.full === "string" && obj.full.trim()) return obj.full.trim();
+    if (typeof obj.short === "string" && obj.short.trim()) return obj.short.trim();
   }
-
-  return rows;
+  return "";
 }
 
-/**
- * Parse the JSON blob embedded in the schedule page for ship/title/port-code data.
- */
-function parseScheduleJson(html: string): NclCompleteItinerary | null {
-  const $ = cheerio.load(html);
-  const raw = $("recently-viewed-cruise-view").attr(
-    "data-recently-viewed-cruise"
+function normalizeDurationDays(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (
+    value &&
+    typeof value === "object" &&
+    typeof (value as { days?: unknown }).days === "number"
+  ) {
+    return (value as { days: number }).days;
+  }
+  return 0;
+}
+
+function isSeaLabel(title: string): boolean {
+  const lower = title.toLowerCase();
+  return (
+    lower.includes("at sea") ||
+    lower.includes("sea day") ||
+    lower.includes("cruising")
   );
-  if (!raw) return null;
-  try {
-    return (JSON.parse(raw) as RecentlyViewedPayload).completeItinerary ?? null;
-  } catch {
-    return null;
+}
+
+function ymdFromIso(value: string): string {
+  return value.slice(0, 10);
+}
+
+function hhmmFromIso(value?: string): string | undefined {
+  if (!value || value.length < 16) return undefined;
+  const time = value.slice(11, 16);
+  return time === "00:00" ? undefined : time;
+}
+
+function addDays(iso: string, n: number): string {
+  const [y, m, d] = iso.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+}
+
+function parseIsoMs(value?: string): number | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+async function fetchAllVacationsItineraries(
+  diag: NclScrapeDiagnostics
+): Promise<VacationsSearchItinerary[]> {
+  const out: VacationsSearchItinerary[] = [];
+  let offset = 0;
+  let total = Number.POSITIVE_INFINITY;
+  while (offset < total) {
+    const url = `${VACATIONS_SEARCH}?limit=${SEARCH_PAGE_SIZE}&offset=${offset}`;
+    const page = await fetchNclJson<VacationsSearchResponse>(
+      url,
+      "/vacations",
+      "vacations_search",
+      diag
+    );
+    const rows = page.itineraries ?? [];
+    total = page.total ?? rows.length;
+    out.push(...rows);
+    if (rows.length === 0) break;
+    offset += rows.length;
   }
+  return out;
 }
 
-// ─── Cached detail per itinerary code ────────────────────────────────────────
-
-interface ItineraryDetail {
-  itinerary: NclCompleteItinerary;
-  portRows: ParsedPortRow[];
-}
-
-async function fetchText(url: string): Promise<string> {
-  const res = await request(url, {
-    headers: {
-      "User-Agent": USER_AGENT,
-      Accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
-      "Accept-Language": "en-US,en;q=0.9",
-    },
-  });
-  if (res.statusCode !== 200) {
-    throw new Error(`HTTP ${res.statusCode} fetching ${url}`);
+/** Full itinerary-code list from legacy browse API (much larger than default vacations search). */
+async function fetchBrowseItineraryCodes(diag: NclScrapeDiagnostics): Promise<string[]> {
+  const rows = await fetchNclJson<BrowseItineraryRow[]>(
+    BROWSE_ITINERARIES,
+    "/cruises",
+    "browse_itineraries",
+    diag
+  );
+  if (!Array.isArray(rows)) {
+    throw new Error("Unexpected browse API response (not an array)");
   }
-  return res.body.text();
+  return [...new Set(rows.flatMap((r) => r.codes ?? []))];
 }
 
-async function loadItineraryDetail(
-  code: string
-): Promise<ItineraryDetail | null> {
-  const url = `${NCL_ORIGIN}/cruises/${encodeURIComponent(code)}/schedule`;
+async function fetchVbItinerary(
+  code: string,
+  diag: NclScrapeDiagnostics
+): Promise<VbItinerary | null> {
   try {
-    const html = await fetchText(url);
-    const itinerary = parseScheduleJson(html);
-    if (!itinerary) return null;
-    const portRows = parseSchedulePortRows(html);
-    return { itinerary, portRows };
+    return await fetchNclJson<VbItinerary>(
+      `${VB_API}/itinerary/${encodeURIComponent(code)}`,
+      "/vacation-builder/planning/cruiseItinerary",
+      "vb_itinerary",
+      diag
+    );
   } catch (err) {
-    logger.debug({ code, err }, "Schedule fetch failed");
+    logger.debug({ code, err }, "Vacation-builder itinerary fetch failed");
     return null;
   }
 }
 
-// ─── Build PortCall[] from parsed rows + sail start date ─────────────────────
+async function fetchVbSailings(
+  code: string,
+  diag: NclScrapeDiagnostics
+): Promise<VbItinerarySailingsResponse | null> {
+  try {
+    return await fetchNclJson<VbItinerarySailingsResponse>(
+      `${VB_API}/v2/itinerary/${encodeURIComponent(code)}/sailings?numberOfGuests=2`,
+      "/vacation-builder/planning/cruiseItinerary",
+      "vb_sailings",
+      diag
+    );
+  } catch (err) {
+    logger.debug({ code, err }, "Vacation-builder sailings fetch failed");
+    return null;
+  }
+}
 
-function buildPortCalls(
-  rows: ParsedPortRow[],
-  embarkMs: number
-): PortCall[] {
-  if (rows.length === 0) return [];
+async function fetchVbPackageEvents(
+  code: string,
+  packageId: string,
+  diag: NclScrapeDiagnostics
+): Promise<VbPackageEventDay[] | null> {
+  try {
+    return await fetchNclJson<VbPackageEventDay[]>(
+      `${VB_API}/itinerary/${encodeURIComponent(code)}/package/${
+        encodeURIComponent(packageId)
+      }/events`,
+      "/vacation-builder/planning/cruiseItinerary",
+      "vb_package_events",
+      diag
+    );
+  } catch (err) {
+    logger.debug({ code, packageId, err }, "Vacation-builder package events fetch failed");
+    return null;
+  }
+}
 
-  const embarkYmd = msToYmd(embarkMs);
-  return rows.map((row, i) => {
+function buildPortCallsFromEvents(days: VbPackageEventDay[]): PortCall[] {
+  const sorted = [...days].sort((a, b) => (a.day ?? 0) - (b.day ?? 0));
+  const out: PortCall[] = [];
+  for (const d of sorted) {
+    const events = [...(d.events ?? [])].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    if (events.length === 0) continue;
+    const primary = events.find((e) =>
+      ["PORT", "AT_SEA", "SCENIC"].includes((e.eventType ?? "").toUpperCase())
+    ) ?? events[0];
+    if (!primary?.title || !primary?.date) continue;
+
+    // Only true for real sea days — not every non-PORT day (land/cruisetour legs use other types).
+    const et = (primary.eventType ?? "").toUpperCase();
+    const isSeaDay = et === "AT_SEA" || isSeaLabel(primary.title);
+    const timeEvents = events
+      .map((e) => hhmmFromIso(e.date))
+      .filter((t): t is string => Boolean(t));
+
     const call: PortCall = {
+      day: d.day ?? (out.length + 1),
+      date: ymdFromIso(primary.date),
+      port: primary.title.trim(),
+      isSeaDay,
+    };
+
+    if (timeEvents.length >= 2) {
+      call.arrival = timeEvents[0];
+      call.departure = timeEvents[timeEvents.length - 1];
+    } else if (timeEvents.length === 1) {
+      if (out.length === 0) call.departure = timeEvents[0];
+      else call.arrival = timeEvents[0];
+    }
+
+    out.push(call);
+  }
+  if (out.length > 0) {
+    const last = out[out.length - 1];
+    if (!last.arrival && last.departure && out.length > 1) {
+      last.arrival = last.departure;
+      delete last.departure;
+    }
+  }
+  return out;
+}
+
+function buildPortCallsFallback(
+  itinerary: VbItinerary,
+  embarkYmd: string
+): PortCall[] {
+  const ports = itinerary.portsOfCall ?? [];
+  if (ports.length > 0) {
+    return ports.map((p, i) => ({
       day: i + 1,
       date: addDays(embarkYmd, i),
-      port: row.port,
-      isSeaDay: row.isSeaDay,
-    };
-    if (row.arrival) call.arrival = row.arrival;
-    if (row.departure) call.departure = row.departure;
-    return call;
-  });
+      port: p.title?.trim() || "At Sea",
+      isSeaDay: isSeaLabel(p.title ?? ""),
+    }));
+  }
+  if (!itinerary.startingLocation) return [];
+  return [{
+    day: 1,
+    date: embarkYmd,
+    port: itinerary.startingLocation,
+    isSeaDay: false,
+  }];
 }
 
-// ─── Main export ─────────────────────────────────────────────────────────────
+function exactCruiseFingerprint(s: Sailing): string {
+  const ports = (s.ports ?? [])
+    .map(
+      (p) =>
+        `${p.day}|${p.date ?? ""}|${p.port}|${p.arrival ?? ""}|${p.departure ?? ""}|${p.isSeaDay ? "1" : "0"}`
+    )
+    .join("\n");
+  return [
+    s.shipName,
+    s.departureDate,
+    s.returnDate,
+    s.departureTime ?? "",
+    s.returnTime ?? "",
+    s.itineraryName,
+    s.departurePort,
+    ports,
+  ].join("\n---\n");
+}
 
 export async function scrapeNclOfficialSite(
   config: CruiseLineConfig,
@@ -296,9 +504,10 @@ export async function scrapeNclOfficialSite(
   windowStart.setHours(0, 0, 0, 0);
   const windowEnd = new Date(windowStart);
   windowEnd.setDate(windowEnd.getDate() + days);
-
   const winStartMs = windowStart.getTime();
   const winEndMs = windowEnd.getTime();
+
+  const diag = emptyDiagnostics();
 
   logger.info(
     {
@@ -307,122 +516,213 @@ export async function scrapeNclOfficialSite(
         windowStart.toISOString().slice(0, 10),
         windowEnd.toISOString().slice(0, 10),
       ],
+      concurrency: NCL_SCRAPE_CONCURRENCY,
+      batchDelayMs: NCL_SCRAPE_BATCH_DELAY_MS,
+      httpMaxRetries: NCL_HTTP_MAX_RETRIES,
+      httpRetryBaseMs: NCL_HTTP_RETRY_BASE_MS,
     },
-    "NCL.com scrape starting"
+    "NCL vacations/vacation-builder scrape starting (throttle tuning via NCL_* env — see file header)"
   );
 
-  // Step 1 — fetch browse index (all itinerary codes + sail dates)
-  const browseJson = await fetchText(BROWSE_ITINERARIES);
-  const rows = JSON.parse(browseJson) as BrowseItineraryRow[];
-  if (!Array.isArray(rows)) {
-    throw new Error("Unexpected browse API response (not an array)");
+  const [searchSettled, browseSettled] = await Promise.allSettled([
+    fetchAllVacationsItineraries(diag),
+    fetchBrowseItineraryCodes(diag),
+  ]);
+
+  let searchRows: VacationsSearchItinerary[] = [];
+  if (searchSettled.status === "fulfilled") {
+    searchRows = searchSettled.value;
+  } else {
+    diag.catalog.vacationsSearchFailed = true;
+    logger.warn(
+      { err: searchSettled.reason },
+      "Vacations search failed (e.g. 403); continuing with browse itinerary codes only"
+    );
   }
 
-  const allCodes = [...new Set(rows.flatMap((r) => r.codes ?? []))];
+  let browseCodes: string[] = [];
+  if (browseSettled.status === "fulfilled") {
+    browseCodes = browseSettled.value;
+  } else {
+    diag.catalog.browseFailed = true;
+    const err = browseSettled.reason;
+    if (searchRows.length > 0) {
+      logger.warn(
+        { err },
+        "Browse index failed; continuing with vacations search codes only"
+      );
+    } else {
+      throw err instanceof Error
+        ? err
+        : new Error(`NCL browse + vacations both failed: ${String(err)}`);
+    }
+  }
+
+  const byCode = new Map<string, VacationsSearchItinerary>();
+  for (const row of searchRows) {
+    if (row.code && !byCode.has(row.code)) byCode.set(row.code, row);
+  }
+  const allCodes = [
+    ...new Set<string>([...browseCodes, ...byCode.keys()]),
+  ];
+  if (allCodes.length === 0) {
+    throw new Error("NCL catalog empty: vacations search and browse both returned no codes");
+  }
+  diag.catalog.vacationsRows = searchRows.length;
+  diag.catalog.vacationsUniqueCodes = byCode.size;
+  diag.catalog.browseUniqueCodes = browseCodes.length;
+  diag.catalog.mergedUniqueCodes = allCodes.length;
   logger.info(
-    { templates: rows.length, uniqueCodes: allCodes.length },
-    "Browse index loaded"
+    {
+      vacationsRows: searchRows.length,
+      vacationsUniqueCodes: byCode.size,
+      browseUniqueCodes: browseCodes.length,
+      mergedUniqueCodes: allCodes.length,
+    },
+    "NCL catalog: vacations search + browse codes merged"
   );
 
-  // Step 2 — fetch schedule page for every itinerary code (concurrently, 6 at a time)
-  const CONCURRENCY = 6;
-  const detailCache = new Map<string, ItineraryDetail | null>();
+  const sailings: Sailing[] = [];
+  const exactSeen = new Set<string>();
+  const filterLower = shipFilter?.toLowerCase();
+  const packageEventsCache = new Map<string, VbPackageEventDay[] | null>();
 
-  for (let i = 0; i < allCodes.length; i += CONCURRENCY) {
-    const batch = allCodes.slice(i, i + CONCURRENCY);
-    await Promise.all(
-      batch.map(async (code) => {
-        const d = await loadItineraryDetail(code);
-        detailCache.set(code, d);
-      })
-    );
+  for (let i = 0; i < allCodes.length; i += NCL_SCRAPE_CONCURRENCY) {
+    const batch = allCodes.slice(i, i + NCL_SCRAPE_CONCURRENCY);
+    const batchResults = await Promise.all(batch.map(async (code) => {
+      const searchRow = byCode.get(code);
+      const itinerary = await fetchVbItinerary(code, diag);
+      if (!itinerary) {
+        diag.processing.codesNoItinerary++;
+        return [];
+      }
+
+      const shipRaw = itinerary.ship?.title || searchRow?.ship?.title || "";
+      if (!shipRaw) {
+        diag.processing.codesNoShipName++;
+        return [];
+      }
+      const shipName = normalizeShipTitle(shipRaw, config);
+      if (filterLower && shipName.toLowerCase() !== filterLower) return [];
+
+      const sailingsResp = await fetchVbSailings(code, diag);
+      if (!sailingsResp) {
+        diag.processing.vbSailingsFetchFailed++;
+      }
+      const candidates = sailingsResp?.results ?? [];
+      if (sailingsResp && candidates.length === 0) {
+        diag.processing.codesZeroSailingResults++;
+      }
+      const out: Sailing[] = [];
+
+      for (const r of candidates) {
+        const s = r.sailing;
+        if (!s?.packageId) continue;
+        const startMs = parseIsoMs(s.vacationStartDate ?? s.sailStartDate);
+        const endMs = parseIsoMs(s.vacationEndDate ?? s.sailEndDate);
+        if (!startMs || !endMs) {
+          diag.processing.sailingPackagesNoDates++;
+          continue;
+        }
+        if (startMs < winStartMs || startMs > winEndMs) {
+          diag.processing.sailingPackagesOutsideWindow++;
+          continue;
+        }
+
+        const departureDate = ymdFromIso(s.vacationStartDate ?? s.sailStartDate!);
+        const returnDate = ymdFromIso(s.vacationEndDate ?? s.sailEndDate!);
+        const duration = Math.max(
+          1,
+          Math.round((endMs - startMs) / (24 * 60 * 60 * 1000))
+        );
+
+        const eventKey = `${code}|${s.packageId}`;
+        let eventDays = packageEventsCache.get(eventKey);
+        if (eventDays === undefined) {
+          eventDays = await fetchVbPackageEvents(code, s.packageId, diag);
+          packageEventsCache.set(eventKey, eventDays);
+          if (eventDays === null) {
+            diag.processing.packageEventsFetchFailed++;
+          }
+        }
+
+        let ports = eventDays ? buildPortCallsFromEvents(eventDays) : [];
+        if (ports.length === 0) {
+          ports = buildPortCallsFallback(itinerary, departureDate);
+        }
+        if (ports.length === 0) continue;
+
+        const itineraryName =
+          normalizeTitle(itinerary.title) ||
+          searchRow?.title?.trim() ||
+          `${normalizeDurationDays(itinerary.duration) || searchRow?.duration?.days || duration}-Day Cruise`;
+        const departurePort = itinerary.startingLocation?.trim() ||
+          searchRow?.startingLocation?.trim() ||
+          ports[0]?.port ||
+          "";
+        const departureTime = ports[0]?.departure;
+        const returnTime = ports[ports.length - 1]?.arrival;
+
+        const sailing: Sailing = {
+          shipName,
+          departureDate,
+          returnDate,
+          duration,
+          itineraryName,
+          departurePort,
+          ports,
+          url: `${NCL_ORIGIN}/vacation-builder/planning/cruiseItinerary?itineraryCode=${encodeURIComponent(code)}&packageId=${encodeURIComponent(s.packageId)}&guests=2&stateroomTypeCode=INSIDE`,
+        };
+        if (departureTime) sailing.departureTime = departureTime;
+        if (returnTime) sailing.returnTime = returnTime;
+
+        const fp = exactCruiseFingerprint(sailing);
+        if (exactSeen.has(fp)) {
+          diag.processing.sailingsSkippedDuplicateFingerprint++;
+          continue;
+        }
+        exactSeen.add(fp);
+        out.push(sailing);
+      }
+
+      return out;
+    }));
+
+    for (const rows of batchResults) sailings.push(...rows);
+
     logger.debug(
       {
-        fetched: Math.min(i + CONCURRENCY, allCodes.length),
+        processed: Math.min(i + NCL_SCRAPE_CONCURRENCY, allCodes.length),
         total: allCodes.length,
       },
-      "Schedule pages cached"
+      "Vacation-builder itinerary batches processed"
     );
-    await sleep(350);
-  }
-
-  // Step 3 — build Sailing objects filtered to the date window
-  const sailings: Sailing[] = [];
-  const filterLower = shipFilter?.toLowerCase();
-
-  for (const row of rows) {
-    if (!row.codes?.length || !row.sailingDates?.length) continue;
-
-    // Find the first code that has detail (most rows have 1–2 codes)
-    let detail: ItineraryDetail | null = null;
-    let linkCode = row.codes[0];
-    for (const code of row.codes) {
-      const d = detailCache.get(code);
-      if (d) {
-        detail = d;
-        linkCode = code;
-        break;
-      }
-    }
-    if (!detail) continue;
-
-    const shipTitle = normalizeShipTitle(detail.itinerary.ship.title, config);
-    if (filterLower && shipTitle.toLowerCase() !== filterLower) continue;
-
-    const itineraryName =
-      detail.itinerary.titleData.title?.trim() ||
-      detail.itinerary.titleData.seoTitle?.trim() ||
-      `${row.duration}-Day Cruise`;
-
-    const durationDays =
-      detail.itinerary.duration?.days || row.duration;
-
-    const departurePort =
-      detail.itinerary.startingLocation ||
-      detail.portRows[0]?.port ||
-      "";
-
-    // Each sail date is an independent sailing of the same itinerary
-    for (const sd of row.sailingDates) {
-      if (sd.start < winStartMs || sd.start > winEndMs) continue;
-
-      const ports = buildPortCalls(detail.portRows, sd.start);
-      if (ports.length === 0) continue;
-
-      const departureDate = msToYmd(sd.start);
-      const returnDate = msToYmd(sd.end);
-
-      // Copy departure/return times from the first/last port call
-      const departureTime = ports[0]?.departure;
-      const returnTime = ports[ports.length - 1]?.arrival;
-
-      const sailing: Sailing = {
-        shipName: shipTitle,
-        departureDate,
-        returnDate,
-        duration: durationDays,
-        itineraryName,
-        departurePort,
-        ports,
-        url: `${NCL_ORIGIN}/cruises/${encodeURIComponent(linkCode)}/schedule`,
-      };
-      if (departureTime) sailing.departureTime = departureTime;
-      if (returnTime) sailing.returnTime = returnTime;
-
-      sailings.push(sailing);
-    }
+    await sleep(NCL_SCRAPE_BATCH_DELAY_MS);
   }
 
   sailings.sort((a, b) => {
     const c = a.departureDate.localeCompare(b.departureDate);
-    return c !== 0 ? c : a.shipName.localeCompare(b.shipName);
+    if (c !== 0) return c;
+    const r = a.returnDate.localeCompare(b.returnDate);
+    if (r !== 0) return r;
+    return a.shipName.localeCompare(b.shipName);
   });
 
   const uniqueShips = [...new Set(sailings.map((s) => s.shipName))].sort();
 
+  const blockedLike =
+    (diag.http.statusHistogram["403"] ?? 0) + (diag.http.statusHistogram["429"] ?? 0);
   logger.info(
-    { sailings: sailings.length, ships: uniqueShips.length },
-    "NCL.com scrape complete"
+    {
+      sailings: sailings.length,
+      ships: uniqueShips.length,
+      diagnostics: diag,
+      note:
+        blockedLike > 0
+          ? "Non-zero 403/429 counts usually explain fewer sailings vs a clean run; compare diagnostics between runs."
+          : "No 403/429 in this run; if counts still differ vs another run, compare codesNoItinerary / vbSailingsFetchFailed.",
+    },
+    "NCL vacations/vacation-builder scrape complete"
   );
 
   return {
@@ -433,5 +733,6 @@ export async function scrapeNclOfficialSite(
     totalSailings: sailings.length,
     ships: uniqueShips,
     sailings,
+    scrapeDiagnostics: diag,
   };
 }

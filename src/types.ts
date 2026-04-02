@@ -114,6 +114,8 @@ export interface ScrapeResult {
   totalSailings: number;
   ships: string[];
   sailings: Sailing[];
+  /** Line-specific diagnostics (e.g. NCL HTTP histogram / drop counts) for comparing runs */
+  scrapeDiagnostics?: unknown;
 }
 
 /**

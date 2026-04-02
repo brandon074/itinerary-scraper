@@ -1,14 +1,37 @@
 import * as fs from "fs";
 import * as path from "path";
-import type { ScrapeResult } from "../types";
+import type { ScrapeResult, PortCall } from "../types";
 import type { CruiseLineConfig } from "../types";
 import { scrapeAll } from "../scraper";
-import { resolveDbConfig, loadDbData, applySailingTimeUpdates, applyPortCallTimeUpdates, applyPortCallNameUpdates, applySailingTitleUpdates } from "./db";
-import { computeDiff, parseTopicTitle } from "./compare";
+import {
+  resolveDbConfig,
+  loadDbData,
+  applySailingTimeUpdates,
+  applyPortCallTimeUpdates,
+  applyPortCallNameUpdates,
+  applyPortCallReplacements,
+  applyNewSailingCreates,
+  applyRemovedSailingDeletes,
+  applySailingTitleUpdates,
+} from "./db";
+import type { DbData } from "./db";
+import { computeDiff } from "./compare";
 import { formatDiffReport, printDiffReport } from "./report";
 import { portTimezone } from "./timezones";
 import { localToUtcDateTime } from "./utcToLocal";
-import type { DiffResult, ChangedSailing, SailingTimeUpdate, PortCallTimeUpdate, PortCallNameUpdate, SailingTitleUpdate } from "./types";
+import type {
+  DiffResult,
+  ChangedSailing,
+  SailingTimeUpdate,
+  PortCallTimeUpdate,
+  PortCallNameUpdate,
+  PortCallReplacementUpdate,
+  NewSailing,
+  NewSailingCreateUpdate,
+  RemovedSailing,
+  RemovedSailingDeleteUpdate,
+  SailingTitleUpdate,
+} from "./types";
 
 export interface DiffOptions {
   lineId: string;
@@ -123,22 +146,43 @@ export async function runDiff(options: DiffOptions): Promise<DiffResult> {
       console.log("\nNo sailing-level time changes to apply.");
     }
 
-    // 5b: Port call time updates (TopicItem.startDateTime / endDateTime)
-    const portUpdates = buildPortCallTimeUpdates(diffResult.changedSailings, applyShipFilter);
-
-    if (portUpdates.length > 0) {
-      console.log(`\nPort call time updates (${portUpdates.length}):`);
-      for (const u of portUpdates) {
+    // 5b: Port call time updates (only when port structure is unchanged)
+    const portTimeUpdates = buildPortCallTimeUpdates(
+      diffResult.changedSailings,
+      applyShipFilter
+    );
+    if (portTimeUpdates.length > 0) {
+      console.log(`\nPort call time updates (${portTimeUpdates.length}):`);
+      for (const u of portTimeUpdates) {
         console.log(`  ${u.description}`);
       }
-      const portCount = await applyPortCallTimeUpdates(dbConfig, portUpdates);
-      console.log(`  → Applied ${portCount} port call time update(s).`);
+      const portTimeCount = await applyPortCallTimeUpdates(dbConfig, portTimeUpdates);
+      console.log(`  → Applied ${portTimeCount} port call time update(s).`);
     } else {
       console.log("\nNo port call time changes to apply.");
     }
 
-    // 5c: Port call name updates (TopicItem.title)
-    const nameUpdates = buildPortCallNameUpdates(diffResult.changedSailings, applyShipFilter);
+    // 5c: Port sync replacement (TopicItem rebuild + TopicEntity mapping)
+    // Only for structural port changes (added/removed/renamed), not time-only changes.
+    const portReplacements = buildPortCallReplacements(
+      diffResult.changedSailings,
+      applyShipFilter
+    );
+
+    if (portReplacements.length > 0) {
+      console.log(`\nPort sync replacements (${portReplacements.length}):`);
+      for (const u of portReplacements) {
+        console.log(`  ${u.description}`);
+      }
+      const replacedCount = await applyPortCallReplacements(dbConfig, portReplacements);
+      console.log(`  → Rebuilt port calls for ${replacedCount} sailing(s).`);
+    } else {
+      console.log("\nNo port sync replacements to apply.");
+    }
+
+    // 5d: Port call name updates (TopicItem.title)
+    // NOTE: port names are now applied via full TopicItem rebuild above.
+    const nameUpdates: PortCallNameUpdate[] = [];
 
     if (nameUpdates.length > 0) {
       console.log(`\nPort call name updates (${nameUpdates.length}):`);
@@ -151,7 +195,7 @@ export async function runDiff(options: DiffOptions): Promise<DiffResult> {
       console.log("\nNo port call name changes to apply.");
     }
 
-    // 5d: Sailing title updates (Topic.title — itinerary name changes)
+    // 5e: Sailing title updates (Topic.title — itinerary name changes)
     const titleUpdates = buildSailingTitleUpdates(diffResult.changedSailings, applyShipFilter);
 
     if (titleUpdates.length > 0) {
@@ -165,7 +209,47 @@ export async function runDiff(options: DiffOptions): Promise<DiffResult> {
       console.log("\nNo sailing title changes to apply.");
     }
 
-    const total = sailingUpdates.length + portUpdates.length + nameUpdates.length + titleUpdates.length;
+    // 5f: New sailing creation (Topic + TopicItems)
+    const externalIdPrefixByShip = deriveExternalIdPrefixByShip(dbData);
+    const existingExternalIds = deriveExistingExternalIds(dbData);
+    const newSailingCreates = buildNewSailingCreates(
+      diffResult.newSailings,
+      externalIdPrefixByShip,
+      existingExternalIds,
+      applyShipFilter
+    );
+    if (newSailingCreates.length > 0) {
+      console.log(`\nNew sailing creates (${newSailingCreates.length}):`);
+      for (const u of newSailingCreates) {
+        console.log(`  ${u.description}`);
+      }
+      const createdCount = await applyNewSailingCreates(dbConfig, newSailingCreates);
+      console.log(`  → Created ${createdCount} new sailing(s).`);
+    } else {
+      console.log("\nNo new sailings to create.");
+    }
+
+    // 5g: Removed sailing deletion (Topic + TopicItems + child topics)
+    const removedDeletes = buildRemovedSailingDeletes(diffResult.removedSailings, applyShipFilter);
+    if (removedDeletes.length > 0) {
+      console.log(`\nRemoved sailing deletes (${removedDeletes.length}):`);
+      for (const u of removedDeletes) {
+        console.log(`  ${u.description}`);
+      }
+      const deletedCount = await applyRemovedSailingDeletes(dbConfig, removedDeletes);
+      console.log(`  → Deleted ${deletedCount} obsolete sailing(s).`);
+    } else {
+      console.log("\nNo removed sailings to delete.");
+    }
+
+    const total =
+      sailingUpdates.length +
+      portTimeUpdates.length +
+      portReplacements.length +
+      nameUpdates.length +
+      titleUpdates.length +
+      newSailingCreates.length +
+      removedDeletes.length;
     if (total === 0) {
       console.log("\nNo changes to apply.");
     }
@@ -197,14 +281,30 @@ function buildSailingTimeUpdates(
       continue;
     }
 
-    // Use scraped departure port for timezone — must match compare.ts which
-    // uses portTimezone(scraped.departurePort) to detect the diff.
-    const departureTz = portTimezone(cs.scrapedSailing.departurePort);
+    const embarkLeg = scrapedEmbarkLeg(cs.scrapedSailing.ports);
+    const debarkLeg = scrapedDebarkLeg(cs.scrapedSailing.ports);
+    const embarkPort = (embarkLeg?.port || cs.scrapedSailing.departurePort).trim();
+    const debarkPort = (debarkLeg?.port || "").trim();
+    const embarkDate = embarkLeg?.date || cs.scrapedSailing.departureDate;
+    const debarkDate = debarkLeg?.date || cs.scrapedSailing.returnDate;
+    const embarkTz = portTimezone(embarkPort);
+    const debarkTz = portTimezone(debarkPort || embarkPort);
+    const normalizedStartTime = embarkLeg?.departure || "00:00";
+    const normalizedEndTime = debarkLeg?.arrival || "23:59";
 
     const departureTimeDiff = cs.fieldDiffs.find((d) => d.field === "departureTime");
     const returnTimeDiff = cs.fieldDiffs.find((d) => d.field === "returnTime");
+    const departurePortDiff = cs.fieldDiffs.find((d) => d.field === "departurePort");
+    const endPortDiff = cs.fieldDiffs.find((d) => d.field === "endPort");
+    const departureDateDiff = cs.fieldDiffs.find((d) => d.field === "departureDate");
 
-    if (!departureTimeDiff && !returnTimeDiff) continue;
+    if (
+      !departureTimeDiff &&
+      !returnTimeDiff &&
+      !departurePortDiff &&
+      !endPortDiff &&
+      !departureDateDiff
+    ) continue;
 
     const update: SailingTimeUpdate = {
       idTopic: cs.dbSailing.idTopic,
@@ -215,34 +315,40 @@ function buildSailingTimeUpdates(
 
     const parts: string[] = [];
 
-    if (departureTimeDiff && departureTimeDiff.scrapedValue) {
-      const newUtc = localToUtcDateTime(
-        cs.scrapedSailing.departureDate,
-        departureTimeDiff.scrapedValue as string,
-        departureTz
-      );
-      update.startDateTime = newUtc;
-      parts.push(
-        `departure ${departureTimeDiff.dbValue} → ${departureTimeDiff.scrapedValue}`
-      );
+    if (departureTimeDiff || departureDateDiff || departurePortDiff) {
+      update.startDateTime = embarkLeg?.departure
+        ? localToUtcDateTime(embarkDate, normalizedStartTime, embarkTz)
+        : literalUtcDateTime(embarkDate, "00:00");
+      parts.push(`startDateTime → ${embarkDate} ${normalizedStartTime}`);
     }
 
-    if (returnTimeDiff && returnTimeDiff.scrapedValue) {
-      const returnDate = cs.scrapedSailing.returnDate;
-      const newUtc = localToUtcDateTime(
-        returnDate,
-        returnTimeDiff.scrapedValue as string,
-        departureTz
-      );
-      update.endDateTime = newUtc;
-      parts.push(
-        `return ${returnTimeDiff.dbValue} → ${returnTimeDiff.scrapedValue}`
-      );
+    if (returnTimeDiff || endPortDiff) {
+      update.endDateTime = debarkLeg?.arrival
+        ? localToUtcDateTime(debarkDate, normalizedEndTime, debarkTz)
+        : literalUtcDateTime(debarkDate, "23:59");
+      parts.push(`endDateTime → ${debarkDate} ${normalizedEndTime}`);
+    }
+    if (departurePortDiff && embarkPort) {
+      update.startLocation = embarkPort;
+      parts.push(`startLocation ${departurePortDiff.dbValue} → ${embarkPort}`);
+    }
+    if (endPortDiff && debarkPort) {
+      update.endLocation = debarkPort;
+      parts.push(`endLocation ${endPortDiff.dbValue} → ${debarkPort}`);
     }
 
     update.description =
       `[${cs.shipName}] ${cs.departureDate} (Topic ${cs.dbSailing.idTopic}): ` +
       parts.join(", ");
+
+    if (
+      update.startDateTime === undefined &&
+      update.endDateTime === undefined &&
+      update.startLocation === undefined &&
+      update.endLocation === undefined
+    ) {
+      continue;
+    }
 
     updates.push(update);
   }
@@ -272,6 +378,17 @@ function buildPortCallTimeUpdates(
 
   for (const cs of changedSailings) {
     if (shipFilter && cs.shipName.toLowerCase() !== shipFilter.toLowerCase()) {
+      continue;
+    }
+    const hasStructuralPortDiff = cs.portCallDiffs.some(
+      (pcd) =>
+        pcd.type === "added" ||
+        pcd.type === "removed" ||
+        (pcd.type === "changed" &&
+          !!pcd.fieldDiffs?.some((fd) => fd.field === "portName"))
+    );
+    if (hasStructuralPortDiff) {
+      // Port list/name changed; this sailing will use full TopicItem rebuild.
       continue;
     }
 
@@ -314,7 +431,7 @@ function buildPortCallTimeUpdates(
         !sp.departure;
 
       if (isDepartureDay) {
-        // Day 1: startDateTime = departure time
+        // Day 1: endDateTime = departure time
         if (departureDiff) {
           if (departureDiff.scrapedValue) {
             const newUtc = localToUtcDateTime(
@@ -322,10 +439,10 @@ function buildPortCallTimeUpdates(
               departureDiff.scrapedValue as string,
               tz
             );
-            update.startDateTime = newUtc;
+            update.endDateTime = newUtc;
           } else {
             // Scraped has no departure → clear the DB value
-            update.startDateTime = null;
+            update.endDateTime = null;
           }
           parts.push(`departure ${departureDiff.dbValue} → ${departureDiff.scrapedValue ?? "(empty)"}`);
         }
@@ -444,13 +561,417 @@ function buildPortCallNameUpdates(
 }
 
 /**
+ * Build full TopicItem replacement payloads for sailings whose port list changed.
+ *
+ * Trigger:
+ *  - Any portCallDiff exists (added/removed/changed), including count mismatch.
+ *
+ * Behavior:
+ *  - Rebuilds all port rows for that Topic from scraped ports so idTopicEntity
+ *    can be synced cleanly with current port titles.
+ */
+function buildPortCallReplacements(
+  changedSailings: ChangedSailing[],
+  shipFilter?: string
+): PortCallReplacementUpdate[] {
+  const updates: PortCallReplacementUpdate[] = [];
+
+  for (const cs of changedSailings) {
+    if (shipFilter && cs.shipName.toLowerCase() !== shipFilter.toLowerCase()) {
+      continue;
+    }
+    if (!cs.portCallDiffs || cs.portCallDiffs.length === 0) {
+      continue;
+    }
+    const hasStructuralPortDiff = cs.portCallDiffs.some(
+      (pcd) =>
+        pcd.type === "added" ||
+        pcd.type === "removed" ||
+        (pcd.type === "changed" &&
+          !!pcd.fieldDiffs?.some((fd) => fd.field === "portName"))
+    );
+    if (!hasStructuralPortDiff) {
+      // Same port list/names; apply times via buildPortCallTimeUpdates instead.
+      continue;
+    }
+
+    const rawPorts = cs.scrapedSailing.ports
+      .map((p) => ({ ...p, port: normalizeScrapedPortLabel(p.port) }))
+      .filter((p) => !p.isSeaDay && !isNarrativePortLabel(p.port)) // DB topic items represent real ports
+      .map((p, idx, arr) => {
+        const date = p.date ?? cs.scrapedSailing.departureDate;
+
+        let startDateTime: Date | null = null;
+        let endDateTime: Date | null = null;
+
+        const isDepartureDay = p.day === 1 && !p.arrival && !!p.departure;
+        const isReturnDay = idx === arr.length - 1 && !!p.arrival && !p.departure;
+
+        if (isDepartureDay) {
+          if (p.departure) {
+            const tz = portTimezone(p.port);
+            // DB convention: first-port departure is stored in endDateTime.
+            endDateTime = localToUtcDateTime(date, p.departure, tz);
+          }
+        } else if (isReturnDay) {
+          if (p.arrival) {
+            const tz = portTimezone(p.port);
+            startDateTime = localToUtcDateTime(date, p.arrival, tz);
+          }
+        } else {
+          if (p.arrival) {
+            const tz = portTimezone(p.port);
+            startDateTime = localToUtcDateTime(date, p.arrival, tz);
+          }
+          if (p.departure) {
+            const tz = portTimezone(p.port);
+            endDateTime = localToUtcDateTime(date, p.departure, tz);
+          }
+        }
+
+        return {
+          title: p.port,
+          startDateTime,
+          endDateTime,
+        };
+      });
+    const ports = collapseConsecutiveSamePortRows(rawPorts);
+
+    updates.push({
+      idTopic: cs.dbSailing.idTopic,
+      shipName: cs.shipName,
+      departureDate: cs.departureDate,
+      ports,
+      description:
+        `[${cs.shipName}] ${cs.departureDate} (Topic ${cs.dbSailing.idTopic}): ` +
+        `rebuild ${ports.length} port call(s)`,
+    });
+  }
+
+  return updates;
+}
+
+function deriveExternalIdPrefixByShip(dbData: DbData): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const s of dbData.sailings) {
+    if (!s.externalID) continue;
+    const ship = dbData.shipById.get(s.idTopicEntity);
+    if (!ship) continue;
+    const m = String(s.externalID).match(/^([A-Za-z]+)/);
+    if (!m) continue;
+    const key = ship.title.toLowerCase().trim();
+    if (!out.has(key)) out.set(key, m[1].toUpperCase());
+  }
+  return out;
+}
+
+function deriveExistingExternalIds(dbData: DbData): Set<string> {
+  const out = new Set<string>();
+  for (const s of dbData.sailings) {
+    if (!s.externalID) continue;
+    out.add(String(s.externalID).trim());
+  }
+  return out;
+}
+
+function fallbackShipPrefix(shipName: string): string {
+  const words = shipName
+    .replace(/[^A-Za-z0-9 ]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const last = words[words.length - 1] ?? shipName;
+  const letters = last.replace(/[^A-Za-z]/g, "").toUpperCase();
+  return (letters.slice(0, 3) || "CRU").padEnd(3, "X");
+}
+
+function yymmdd(isoDate: string): string {
+  const m = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return "000000";
+  return `${m[1].slice(2)}${m[2]}${m[3]}`;
+}
+
+function allocateExternalId(
+  base: string,
+  usedInRun: Set<string>,
+  existingInDb: Set<string>
+): string {
+  if (!usedInRun.has(base) && !existingInDb.has(base)) {
+    usedInRun.add(base);
+    return base;
+  }
+  let n = 1;
+  while (true) {
+    const candidate = `${base}${n}`;
+    if (!usedInRun.has(candidate) && !existingInDb.has(candidate)) {
+      usedInRun.add(candidate);
+      return candidate;
+    }
+    n++;
+  }
+}
+
+function literalUtcDateTime(isoDate: string, hhmm: "00:00" | "23:59"): Date {
+  const [h, m] = hhmm.split(":").map((n) => parseInt(n, 10));
+  const d = new Date(`${isoDate}T00:00:00Z`);
+  d.setUTCHours(h, m, 0, 0);
+  return d;
+}
+
+function isNarrativePortLabel(title: string): boolean {
+  void title;
+  // Keep day/land labels in compare/apply flow; do not exclude as narrative.
+  return false;
+}
+
+function stripDayWeekPrefix(title: string): string {
+  let t = title.trim();
+  t = t.replace(/^day\s*:?\s*\d+\s*[:\-]?\s*/i, "");
+  t = t.replace(
+    /^(monday|mon|tuesday|tue|wednesday|wed|thursday|thu|friday|fri|saturday|sat|sunday|sun)\b[\s,:-]*/i,
+    ""
+  );
+  t = t.replace(/^debark\/?/i, "");
+  t = t.replace(/^embark\/?/i, "");
+  // Remove leftover leading separators from labels like "- Festival..."
+  t = t.replace(/^[\s\-–—:;,.*/\\|]+/, "");
+  return t.trim();
+}
+
+function normalizeScrapedPortLabel(title: string): string {
+  const cleaned = stripDayWeekPrefix(title);
+  return cleaned.length > 0 ? cleaned : title.trim();
+}
+
+function collapseConsecutiveSameScrapedPorts(ports: PortCall[]): PortCall[] {
+  const nonSea = ports
+    .map((p) => ({ ...p, port: normalizeScrapedPortLabel(p.port) }))
+    .filter((p) => !p.isSeaDay && !isNarrativePortLabel(p.port));
+  if (nonSea.length <= 1) return nonSea;
+  const result: PortCall[] = [];
+  let current: PortCall = { ...nonSea[0] };
+  for (let i = 1; i < nonSea.length; i++) {
+    const next = nonSea[i];
+    if (next.port === current.port) {
+      if (!current.arrival && next.arrival) current.arrival = next.arrival;
+      if (next.departure) current.departure = next.departure;
+      continue;
+    }
+    result.push(current);
+    current = { ...next };
+  }
+  result.push(current);
+  return result;
+}
+
+function scrapedEmbarkLeg(ports: PortCall[]): PortCall | undefined {
+  return collapseConsecutiveSameScrapedPorts(ports).find((x) => !x.isSeaDay);
+}
+
+function scrapedDebarkLeg(ports: PortCall[]): PortCall | undefined {
+  return [...collapseConsecutiveSameScrapedPorts(ports)].reverse().find((x) => !x.isSeaDay);
+}
+
+function scrapedEmbarkPort(ports: PortCall[], fallback?: string): string {
+  return (scrapedEmbarkLeg(ports)?.port || fallback || "").trim();
+}
+
+function scrapedDebarkPort(ports: PortCall[], fallback?: string): string {
+  return (scrapedDebarkLeg(ports)?.port || fallback || "").trim();
+}
+
+function buildNewSailingCreates(
+  newSailings: NewSailing[],
+  externalIdPrefixByShip: Map<string, string>,
+  existingExternalIds: Set<string>,
+  shipFilter?: string
+): NewSailingCreateUpdate[] {
+  const updates: NewSailingCreateUpdate[] = [];
+  const allocatedExternalIds = new Set<string>();
+
+  for (const ns of newSailings) {
+    const s = ns.sailing;
+    if (shipFilter && s.shipName.toLowerCase() !== shipFilter.toLowerCase()) {
+      continue;
+    }
+
+    const nonSeaPorts = s.ports
+      .map((p) => ({ ...p, port: normalizeScrapedPortLabel(p.port) }))
+      .filter((p) => !p.isSeaDay && !isNarrativePortLabel(p.port));
+    if (nonSeaPorts.length === 0) continue;
+
+    const embarkLeg = scrapedEmbarkLeg(s.ports);
+    const debarkLeg = scrapedDebarkLeg(s.ports);
+    const embarkPort = scrapedEmbarkPort(s.ports, s.departurePort || nonSeaPorts[0].port);
+    const debarkPort = scrapedDebarkPort(
+      s.ports,
+      nonSeaPorts[nonSeaPorts.length - 1]?.port
+    );
+    const departureTz = portTimezone(embarkPort || nonSeaPorts[0].port);
+
+    const startTime = embarkLeg?.departure || "00:00";
+    const startDate = embarkLeg?.date || s.departureDate;
+    const startDateTime = embarkLeg?.departure
+      ? localToUtcDateTime(startDate, startTime, departureTz)
+      : literalUtcDateTime(startDate, "00:00");
+
+    const endTime = debarkLeg?.arrival || "23:59";
+    const endDate = debarkLeg?.date || s.returnDate;
+    const endTz = portTimezone(debarkPort || embarkPort);
+    const endDateTime = debarkLeg?.arrival
+      ? localToUtcDateTime(endDate, endTime, endTz)
+      : literalUtcDateTime(endDate, "23:59");
+
+    const rawPorts = nonSeaPorts.map((p, idx, arr) => {
+      const date = p.date ?? s.departureDate;
+
+      let startDateTime: Date | null = null;
+      let endDateTime: Date | null = null;
+
+      const isDepartureDay = p.day === 1 && !p.arrival && !!p.departure;
+      const isReturnDay = idx === arr.length - 1 && !!p.arrival && !p.departure;
+
+      if (isDepartureDay) {
+        if (p.departure) {
+          const tz = portTimezone(p.port);
+          // DB convention: first-port departure is stored in endDateTime.
+          endDateTime = localToUtcDateTime(date, p.departure, tz);
+        }
+      } else if (isReturnDay) {
+        if (p.arrival) {
+          const tz = portTimezone(p.port);
+          startDateTime = localToUtcDateTime(date, p.arrival, tz);
+        }
+      } else {
+        if (p.arrival) {
+          const tz = portTimezone(p.port);
+          startDateTime = localToUtcDateTime(date, p.arrival, tz);
+        }
+        if (p.departure) {
+          const tz = portTimezone(p.port);
+          endDateTime = localToUtcDateTime(date, p.departure, tz);
+        }
+      }
+
+      return {
+        title: p.port,
+        startDateTime,
+        endDateTime,
+      };
+    });
+    const ports = collapseConsecutiveSamePortRows(rawPorts);
+
+    const shipKey = s.shipName.toLowerCase().trim();
+    const prefix =
+      externalIdPrefixByShip.get(shipKey) ?? fallbackShipPrefix(s.shipName);
+    const baseExternalID = `${prefix}${yymmdd(s.departureDate)}`;
+    const externalID = allocateExternalId(
+      baseExternalID,
+      allocatedExternalIds,
+      existingExternalIds
+    );
+    const locationPorts = nonSeaPorts.filter((p) => !isNarrativePortLabel(p.port));
+    const startLocation =
+      embarkPort || locationPorts[0]?.port || nonSeaPorts[0].port;
+    const endLocation =
+      debarkPort ||
+      locationPorts[locationPorts.length - 1]?.port ||
+      nonSeaPorts[nonSeaPorts.length - 1].port;
+
+    updates.push({
+      shipName: s.shipName,
+      departureDate: s.departureDate,
+      title: s.itineraryName,
+      startDateTime,
+      endDateTime,
+      startLocation,
+      endLocation,
+      externalID,
+      ports,
+      description:
+        `[${s.shipName}] ${s.departureDate}: create Topic "${s.itineraryName}" (externalID=${externalID}) with ${ports.length} port call(s)`,
+    });
+  }
+
+  return updates;
+}
+
+/**
+ * Collapse consecutive rows for the same port into one DB row.
+ *
+ * Example:
+ *   Day3 Bermuda (start only) + Day4 Bermuda (empty) + Day5 Bermuda (end only)
+ * becomes one row: Bermuda (start + end).
+ */
+function collapseConsecutiveSamePortRows(
+  ports: Array<{ title: string; startDateTime: Date | null; endDateTime: Date | null }>
+): Array<{ title: string; startDateTime: Date | null; endDateTime: Date | null }> {
+  if (ports.length <= 1) return ports;
+
+  const result: Array<{ title: string; startDateTime: Date | null; endDateTime: Date | null }> = [];
+
+  let current = { ...ports[0] };
+  for (let i = 1; i < ports.length; i++) {
+    const next = ports[i];
+
+    const currentHasTime = !!current.startDateTime || !!current.endDateTime;
+    const nextHasTime = !!next.startDateTime || !!next.endDateTime;
+    // Only collapse same-port runs when at least one row carries a time signal.
+    // If both rows are untimed (common land/tour labels), keep both entries.
+    if (next.title === current.title && (currentHasTime || nextHasTime)) {
+      // Keep earliest non-null start within the run.
+      if (
+        next.startDateTime &&
+        (!current.startDateTime || next.startDateTime.getTime() < current.startDateTime.getTime())
+      ) {
+        current.startDateTime = next.startDateTime;
+      }
+      // Keep latest non-null end within the run.
+      if (
+        next.endDateTime &&
+        (!current.endDateTime || next.endDateTime.getTime() > current.endDateTime.getTime())
+      ) {
+        current.endDateTime = next.endDateTime;
+      }
+      continue;
+    }
+
+    result.push(current);
+    current = { ...next };
+  }
+
+  result.push(current);
+  return result;
+}
+
+function buildRemovedSailingDeletes(
+  removedSailings: RemovedSailing[],
+  shipFilter?: string
+): RemovedSailingDeleteUpdate[] {
+  const updates: RemovedSailingDeleteUpdate[] = [];
+
+  for (const rs of removedSailings) {
+    if (shipFilter && rs.shipName.toLowerCase() !== shipFilter.toLowerCase()) {
+      continue;
+    }
+
+    updates.push({
+      idTopic: rs.dbSailing.idTopic,
+      shipName: rs.shipName,
+      departureDate: rs.departureDate,
+      description:
+        `[${rs.shipName}] ${rs.departureDate} (Topic ${rs.dbSailing.idTopic}): delete obsolete itinerary`,
+    });
+  }
+
+  return updates;
+}
+
+/**
  * Extract sailing title updates from changed sailings.
  *
- * For each changed sailing with an `itineraryName` field diff, reconstructs
- * the Topic.title by replacing the itinerary name portion while keeping the
- * existing duration and departure port from the DB title.
- *
- * DB title format: "{duration}-day {itineraryName} from {departurePort}"
+ * For each changed sailing with an `itineraryName` field diff, sets
+ * Topic.title directly to the scraped itinerary name.
  *
  * @param shipFilter  If set, only include sailings for this ship (case-insensitive).
  */
@@ -470,18 +991,8 @@ function buildSailingTitleUpdates(
 
     const oldTitle = cs.dbSailing.title;
 
-    // Parse the existing DB title to extract duration and departure port
-    const parsed = parseTopicTitle(oldTitle);
-    if (!parsed) {
-      // Can't reconstruct title if the format doesn't match
-      console.warn(
-        `  [SKIP] Cannot parse Topic.title for Topic ${cs.dbSailing.idTopic}: "${oldTitle}"`
-      );
-      continue;
-    }
-
     const newItineraryName = (itineraryDiff.scrapedValue as string).trim();
-    const newTitle = `${parsed.duration}-day ${newItineraryName} from ${parsed.departurePort}`;
+    const newTitle = newItineraryName;
 
     // Skip if the reconstructed title is identical
     if (newTitle === oldTitle) continue;
