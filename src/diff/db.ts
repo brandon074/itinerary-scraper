@@ -208,8 +208,10 @@ export async function resolveDbConfig(
   );
 }
 
-/** Create a MySQL connection (read-only usage). */
-async function connect(config: DbConfig): Promise<mysql.Connection> {
+/** Create a MySQL connection (read/write, UTC session timezone). */
+export async function openMysqlConnection(
+  config: DbConfig
+): Promise<mysql.Connection> {
   return mysql.createConnection({
     host: config.host,
     port: config.port,
@@ -312,7 +314,7 @@ export async function loadDbData(
   windowStart: string,
   windowEnd: string
 ): Promise<DbData> {
-  const conn = await connect(config);
+  const conn = await openMysqlConnection(config);
   try {
     const ships = await loadShips(conn);
     const sailings = await loadSailings(conn, windowStart, windowEnd);
@@ -369,7 +371,7 @@ export async function applySailingTimeUpdates(
 ): Promise<number> {
   if (updates.length === 0) return 0;
 
-  const conn = await connect(config);
+  const conn = await openMysqlConnection(config);
   let totalUpdated = 0;
 
   try {
@@ -431,7 +433,7 @@ export async function applyPortCallTimeUpdates(
 ): Promise<number> {
   if (updates.length === 0) return 0;
 
-  const conn = await connect(config);
+  const conn = await openMysqlConnection(config);
   let totalUpdated = 0;
 
   try {
@@ -488,7 +490,7 @@ export async function applyPortCallNameUpdates(
 ): Promise<number> {
   if (updates.length === 0) return 0;
 
-  const conn = await connect(config);
+  const conn = await openMysqlConnection(config);
   let totalUpdated = 0;
 
   try {
@@ -527,7 +529,7 @@ export async function applyPortCallReplacements(
 ): Promise<number> {
   if (updates.length === 0) return 0;
 
-  const conn = await connect(config);
+  const conn = await openMysqlConnection(config);
   let totalReplaced = 0;
 
   try {
@@ -597,7 +599,7 @@ export async function applyNewSailingCreates(
 ): Promise<number> {
   if (updates.length === 0) return 0;
 
-  const conn = await connect(config);
+  const conn = await openMysqlConnection(config);
   let totalCreated = 0;
 
   try {
@@ -681,7 +683,7 @@ export async function applyRemovedSailingDeletes(
 ): Promise<number> {
   if (updates.length === 0) return 0;
 
-  const conn = await connect(config);
+  const conn = await openMysqlConnection(config);
   let totalDeleted = 0;
 
   try {
@@ -740,7 +742,7 @@ export async function applySailingTitleUpdates(
 ): Promise<number> {
   if (updates.length === 0) return 0;
 
-  const conn = await connect(config);
+  const conn = await openMysqlConnection(config);
   let totalUpdated = 0;
 
   try {

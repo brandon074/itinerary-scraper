@@ -17,6 +17,7 @@ import {
 import type { DbData } from "./db";
 import { computeDiff } from "./compare";
 import { formatDiffReport, printDiffReport } from "./report";
+import { runTopicBookOptions } from "../topic-book-options";
 import { portTimezone } from "./timezones";
 import { localToUtcDateTime } from "./utcToLocal";
 import type {
@@ -45,6 +46,8 @@ export interface DiffOptions {
   outFile?: string;
   apply?: boolean;
   applyShipFilter?: string;
+  /** After diff (and apply if enabled), sync TopicBookOptions / CompositeStyle (NCL only today). */
+  topicBookOptions?: boolean;
 }
 
 /**
@@ -57,7 +60,7 @@ export interface DiffOptions {
 export async function runDiff(options: DiffOptions): Promise<DiffResult> {
   const {
     lineId, config, days, env, fromFile, jsonOutput, noColor, outFile,
-    apply, applyShipFilter,
+    apply, applyShipFilter, topicBookOptions,
   } = options;
 
   // ── Step 1: Load scraped data ──
@@ -253,6 +256,15 @@ export async function runDiff(options: DiffOptions): Promise<DiffResult> {
     if (total === 0) {
       console.log("\nNo changes to apply.");
     }
+  }
+
+  if (topicBookOptions) {
+    await runTopicBookOptions({
+      dbConfig,
+      lineId,
+      dbEnv: env,
+      shipFilter: applyShipFilter,
+    });
   }
 
   return diffResult;

@@ -3,6 +3,8 @@ import * as path from "path";
 import { scrapeAll } from "./scraper";
 import { getCruiseLineConfig, VALID_LINE_IDS } from "./lines";
 import { runDiff } from "./diff";
+import { resolveDbConfig } from "./diff/db";
+import { runTopicBookOptions } from "./topic-book-options";
 
 interface ParsedArgs {
   lineId: string;
@@ -17,6 +19,8 @@ interface ParsedArgs {
   scrapeOutput?: string;
   apply: boolean;
   ship?: string;
+  /** Sync TopicBookOptions / CompositeStyle after diff (NCL; requires SKU env — see nclProfile.ts) */
+  topicBookOptions: boolean;
 }
 
 function defaultDaysUntilYearEnd(): number {
@@ -50,6 +54,7 @@ function printUsage(): void {
   console.error(`  --out-file, --output <path>  Write diff report to a file (plain text; use with --json for .json)`);
   console.error(`\nApply options (use with --diff):`);
   console.error(`  --apply               Write detected time changes back to the database`);
+  console.error(`  --topic-book-options  After diff/apply, sync book composite styles & TopicBookOptions (NCL; or alone without --diff)`);
   console.error(`\nDB credentials for --diff (checked in order):`);
   console.error(`  1. AWS Secrets Manager   secret: {env}/mysql/{lineId}`);
   console.error(`     Default: dev/mysql/{lineId}  (use --prod for prod/mysql/{lineId})`);
@@ -91,6 +96,7 @@ function parseArgs(): ParsedArgs {
   let scrapeOutput: string | undefined;
   let apply = false;
   let ship: string | undefined;
+  let topicBookOptions = false;
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--line" && args[i + 1]) {
@@ -118,6 +124,8 @@ function parseArgs(): ParsedArgs {
       i++;
     } else if (args[i] === "--apply") {
       apply = true;
+    } else if (args[i] === "--topic-book-options") {
+      topicBookOptions = true;
     } else if (args[i] === "--ship" && args[i + 1]) {
       ship = args[i + 1];
       i++;
@@ -167,6 +175,7 @@ function parseArgs(): ParsedArgs {
     scrapeOutput,
     apply,
     ship,
+    topicBookOptions,
   };
 }
 
@@ -183,8 +192,24 @@ async function main(): Promise<void> {
     scrapeOutput,
     apply,
     ship,
+    topicBookOptions,
   } = parseArgs();
   const config = getCruiseLineConfig(lineId);
+
+  // Topic book options only (no scrape / diff report)
+  if (topicBookOptions && !diff) {
+    const dbConfig = await resolveDbConfig(lineId, env);
+    console.log(
+      `Connecting for topic book options: "${dbConfig.database}" at ${dbConfig.host}:${dbConfig.port} (${env})`
+    );
+    await runTopicBookOptions({
+      dbConfig,
+      lineId,
+      dbEnv: env,
+      shipFilter: ship,
+    });
+    return;
+  }
 
   // ── Diff mode ──
   if (diff) {
@@ -199,6 +224,7 @@ async function main(): Promise<void> {
       outFile,
       apply,
       applyShipFilter: ship,
+      topicBookOptions,
     });
     return;
   }
