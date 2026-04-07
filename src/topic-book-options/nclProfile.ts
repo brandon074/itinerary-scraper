@@ -51,6 +51,15 @@ const NCL_STYLE_IDS_PROD: TopicBookStyleIds = {
 const NCL_SKU_HARDCOVER_10x10 = 13041;
 const NCL_SKU_LAYFLAT_10x10 = 13042;
 
+/** PHP mbdefinitions: `trID_BOOK_SIZE_10x10` */
+const NCL_BOOK_SIZE_10x10 = 7;
+
+/** PHP mbdefinitions — YearbookProperties finishType / Cover types (createTopicBookOption) */
+const NCL_TR_FINISH_TYPE_MATTE = 1; // TR_FINISH_TYPE_MATTE
+const NCL_TR_FINISH_MATTE_EMBOSSED = 6; // TR_FINISH_MATTE_EMBOSSED (not 2)
+const NCL_COVER_HARD = 1; // COVER_HARD
+const NCL_COVER_HARD_LAYFLAT = 2; // COVER_HARD_LAYFLAT
+
 function readInt(key: string, fallback: number): number {
   const raw = process.env[key];
   if (raw === undefined || raw === "") return fallback;
@@ -91,9 +100,8 @@ function nclStyleIdsForEnv(dbEnv: string): TopicBookStyleIds {
 }
 
 /**
- * SKUs default to PHP `trSKU_CUSTOM_BOOK_*` (13041 / 13042). Override with
- * NCL_TBO_SKU_STANDARD / NCL_TBO_SKU_PREMIUM if your DB differs.
- * Finish/cover/bookSize: NCL_TBO_FINISH_MATTE, etc. (defaults 1/2 as in many PHP installs).
+ * Numeric IDs from API `mbdefinitions.php` (finish/cover/book size + trSKU_CUSTOM_BOOK_*).
+ * Override with NCL_TBO_* env vars if a fork uses different defines.
  */
 function nclProductConstants(): TopicBookProductConstants {
   const s1 = readInt("NCL_TBO_SKU_STANDARD", NCL_SKU_HARDCOVER_10x10);
@@ -101,11 +109,14 @@ function nclProductConstants(): TopicBookProductConstants {
   return {
     skuStandardHardcover10x10: s1,
     skuPremiumLayflat10x10: s2,
-    finishMatte: readInt("NCL_TBO_FINISH_MATTE", 1),
-    finishMatteEmbossed: readInt("NCL_TBO_FINISH_MATTE_EMBOSSED", 2),
-    coverHard: readInt("NCL_TBO_COVER_HARD", 1),
-    coverHardLayflat: readInt("NCL_TBO_COVER_HARD_LAYFLAT", 2),
-    bookSize10x10: readInt("NCL_TBO_BOOK_SIZE", 1),
+    finishMatte: readInt("NCL_TBO_FINISH_MATTE", NCL_TR_FINISH_TYPE_MATTE),
+    finishMatteEmbossed: readInt(
+      "NCL_TBO_FINISH_MATTE_EMBOSSED",
+      NCL_TR_FINISH_MATTE_EMBOSSED
+    ),
+    coverHard: readInt("NCL_TBO_COVER_HARD", NCL_COVER_HARD),
+    coverHardLayflat: readInt("NCL_TBO_COVER_HARD_LAYFLAT", NCL_COVER_HARD_LAYFLAT),
+    bookSize10x10: readInt("NCL_TBO_BOOK_SIZE", NCL_BOOK_SIZE_10x10),
   };
 }
 

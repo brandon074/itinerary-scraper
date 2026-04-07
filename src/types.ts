@@ -101,6 +101,8 @@ export interface Sailing {
   itineraryName: string;
   departurePort: string;
   ports: PortCall[];
+  /** Seaware / vendor id for stable DB sync (e.g. Lindblad Algolia departureId → Topic.externalID). */
+  externalID?: string;
   priceFrom?: number;
   currency?: string;
   url: string;

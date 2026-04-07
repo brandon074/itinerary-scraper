@@ -223,10 +223,18 @@ export async function openMysqlConnection(
   });
 }
 
-/** Load all ships (TopicEntity where type = 0). */
-async function loadShips(conn: mysql.Connection): Promise<DbShip[]> {
+/** Load ships: type 0 plus optional Lindblad cruise-entity type (see LINDBLAD_SHIP_ENTITY_TYPE). */
+async function loadShips(conn: mysql.Connection, lineId?: string): Promise<DbShip[]> {
+  const types = new Set<number>([0]);
+  if (lineId === "lindblad") {
+    const t = parseInt(process.env.LINDBLAD_SHIP_ENTITY_TYPE ?? "", 10);
+    if (Number.isFinite(t) && t !== 0) types.add(t);
+  }
+  const typeList = [...types];
+  const ph = typeList.map(() => "?").join(",");
   const [rows] = await conn.execute<mysql.RowDataPacket[]>(
-    "SELECT id, title, enabled FROM TopicEntity WHERE type = 0"
+    `SELECT id, title, enabled FROM TopicEntity WHERE type IN (${ph})`,
+    typeList
   );
   return rows.map((r) => ({
     id: r.id as number,
@@ -312,11 +320,12 @@ export interface DbData {
 export async function loadDbData(
   config: DbConfig,
   windowStart: string,
-  windowEnd: string
+  windowEnd: string,
+  lineId?: string
 ): Promise<DbData> {
   const conn = await openMysqlConnection(config);
   try {
-    const ships = await loadShips(conn);
+    const ships = await loadShips(conn, lineId);
     const sailings = await loadSailings(conn, windowStart, windowEnd);
 
     // Build ship lookup
@@ -595,7 +604,8 @@ export async function applyPortCallReplacements(
  */
 export async function applyNewSailingCreates(
   config: DbConfig,
-  updates: NewSailingCreateUpdate[]
+  updates: NewSailingCreateUpdate[],
+  options?: { shipTopicEntity?: { type: number; defaultTheme: number } }
 ): Promise<number> {
   if (updates.length === 0) return 0;
 
@@ -609,7 +619,11 @@ export async function applyNewSailingCreates(
     for (let idx = 0; idx < updates.length; idx++) {
       const update = updates[idx];
       logApplyProgress("new", idx + 1, updates.length);
-      const shipEntityId = await getOrCreateShipTopicEntity(conn, update.shipName);
+      const shipEntityId = await getOrCreateShipTopicEntity(
+        conn,
+        update.shipName,
+        options?.shipTopicEntity
+      );
 
       const [topicInsert] = await conn.execute<mysql.ResultSetHeader>(
         `INSERT INTO Topic
@@ -817,8 +831,24 @@ async function resolveDefaultPortEntityType(
 
 async function getOrCreateShipTopicEntity(
   conn: mysql.Connection,
-  shipName: string
+  shipName: string,
+  cruiseShip?: { type: number; defaultTheme: number }
 ): Promise<number> {
+  if (cruiseShip) {
+    const [existing] = await conn.execute<mysql.RowDataPacket[]>(
+      "SELECT id FROM TopicEntity WHERE type = ? AND title = ? AND defaultTheme = ? LIMIT 1",
+      [cruiseShip.type, shipName, cruiseShip.defaultTheme]
+    );
+    if (existing.length > 0) {
+      return existing[0].id as number;
+    }
+    const [insertResult] = await conn.execute<mysql.ResultSetHeader>(
+      "INSERT INTO TopicEntity (type, title, defaultTheme) VALUES (?, ?, ?)",
+      [cruiseShip.type, shipName, cruiseShip.defaultTheme]
+    );
+    return insertResult.insertId;
+  }
+
   const [existing] = await conn.execute<mysql.RowDataPacket[]>(
     "SELECT id FROM TopicEntity WHERE type = 0 AND title = ? LIMIT 1",
     [shipName]

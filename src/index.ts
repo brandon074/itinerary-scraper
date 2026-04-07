@@ -81,6 +81,9 @@ function printUsage(): void {
   console.error(`  npx ts-node src/index.ts --line ncl --diff --from-file ncl-sailings.json`);
   console.error(`  npx ts-node src/index.ts --line msc --diff --json`);
   console.error(`  npx ts-node src/index.ts --line ncl --diff --from-file ncl-sailings.json --out-file ncl-diff.txt`);
+  console.error(
+    `  npx ts-node src/index.ts --line lindblad --diff --from-file lindblad-sailings.json --apply`
+  );
 }
 
 function parseArgs(): ParsedArgs {

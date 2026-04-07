@@ -11,6 +11,7 @@ import type {
 } from "./types";
 import { scrapeNclOfficialSite } from "./ncl-site-scraper";
 import { scrapeCarnivalOfficialSite } from "./carnival-site-scraper";
+import { scrapeLindbladOfficialSite } from "./lindblad-site-scraper";
 
 const logger = pino({ level: process.env.LOG_LEVEL ?? "info" });
 
@@ -1795,6 +1796,9 @@ export async function scrapeAll(
   }
   if (config.id === "carnival") {
     return scrapeCarnivalOfficialSite(config, days, shipFilter);
+  }
+  if (config.id === "lindblad") {
+    return scrapeLindbladOfficialSite(config, days, shipFilter);
   }
 
   const now = new Date();

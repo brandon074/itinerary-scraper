@@ -12,19 +12,68 @@ export interface RunTopicBookOptionsParams {
   shipFilter?: string;
 }
 
+/** Locales TreeRing uses for TopicBookOptions (matches prod TopicBookOptions.language). */
+const TOPIC_BOOK_LOCALES = ["en", "es", "de", "fr", "it", "pt"] as const;
+type TopicBookLocale = (typeof TOPIC_BOOK_LOCALES)[number];
+
+const TOPIC_BOOK_LABELS: Record<
+  TopicBookLocale,
+  {
+    standardTitle: string;
+    premiumTitle: string;
+    standardDesc: string;
+    premiumDesc: string;
+  }
+> = {
+  en: {
+    standardTitle: "Standard (up to 28 Pages)",
+    premiumTitle: "Premium (up to 34 Pages)",
+    standardDesc: "Traditional binding, Matte hard cover",
+    premiumDesc: "Beautiful layflat pages, Embossed hard cover",
+  },
+  es: {
+    standardTitle: "Estándar (hasta 28 páginas)",
+    premiumTitle: "Premium (hasta 34 páginas)",
+    standardDesc: "Encuadernado tradicional,  Tapa dura acabado mate",
+    premiumDesc: "Páginas en hermosa apertura plana, Tapa dura con relieve",
+  },
+  de: {
+    standardTitle: "Standard (bis zu 28 Seiten)",
+    premiumTitle: "Premium (bis zu 34 Seiten)",
+    standardDesc: "Klassische Bindung, Mattes Hardcover",
+    premiumDesc: "Wunderschöne Layflat-Seiten, Geprägtes Hardcover",
+  },
+  fr: {
+    standardTitle: "Standard (jusqu'à 28 pages)",
+    premiumTitle: "Premium (jusqu'à 34 pages)",
+    standardDesc: "Reliure traditionnelle, Couverture rigide mate",
+    premiumDesc: "Magnifiques pages layflat, Couverture rigide embossée",
+  },
+  it: {
+    standardTitle: "Standard (fino a 28 pagine)",
+    premiumTitle: "Premium (fino a 34 pagine)",
+    standardDesc: "Rilegatura tradizionale, Copertina rigida opaca",
+    premiumDesc: "Bellissime pagine layflat, Copertina rigida in rilievo",
+  },
+  pt: {
+    standardTitle: "Padrão (até 28 páginas)",
+    premiumTitle: "Premium (até 34 páginas)",
+    standardDesc: "Encadernação tradicional, Capa dura fosca",
+    premiumDesc: "Páginas layflat lindíssimas, Capa dura em alto-relevo",
+  },
+};
+
+function labelsForLanguage(language: string) {
+  return TOPIC_BOOK_LABELS[language as TopicBookLocale] ?? TOPIC_BOOK_LABELS.en;
+}
+
 function optionTitle(
   sku: number,
   language: string,
   premiumSku: number
 ): string {
-  if (language === "es") {
-    return sku === premiumSku
-      ? "Premium (hasta 34 páginas)"
-      : "Estándar (hasta 28 páginas)";
-  }
-  return sku === premiumSku
-    ? "Premium (up to 34 Pages)"
-    : "Standard (up to 28 Pages)";
+  const L = labelsForLanguage(language);
+  return sku === premiumSku ? L.premiumTitle : L.standardTitle;
 }
 
 function optionDescription(
@@ -32,14 +81,8 @@ function optionDescription(
   language: string,
   premiumSku: number
 ): string {
-  if (language === "es") {
-    return sku === premiumSku
-      ? "Páginas en hermosa apertura plana, Tapa dura con relieve"
-      : "Encuadernado tradicional, Tapa dura acabado mate";
-  }
-  return sku === premiumSku
-    ? "Beautiful layflat pages, Embossed hard cover"
-    : "Traditional binding, Matte hard cover";
+  const L = labelsForLanguage(language);
+  return sku === premiumSku ? L.premiumDesc : L.standardDesc;
 }
 
 function coverStyleForTopic(
@@ -188,36 +231,25 @@ async function processTopic(
     finishType: number;
     coverType: number;
     language: string;
-  }> = [
-    {
-      sku: pc.skuStandardHardcover10x10,
-      idCompositeStyle: standardCompositeId,
-      finishType: pc.finishMatte,
-      coverType: pc.coverHard,
-      language: "en",
-    },
-    {
-      sku: pc.skuPremiumLayflat10x10,
-      idCompositeStyle: premiumCompositeId,
-      finishType: pc.finishMatteEmbossed,
-      coverType: pc.coverHardLayflat,
-      language: "en",
-    },
-    {
-      sku: pc.skuStandardHardcover10x10,
-      idCompositeStyle: standardCompositeId,
-      finishType: pc.finishMatte,
-      coverType: pc.coverHard,
-      language: "es",
-    },
-    {
-      sku: pc.skuPremiumLayflat10x10,
-      idCompositeStyle: premiumCompositeId,
-      finishType: pc.finishMatteEmbossed,
-      coverType: pc.coverHardLayflat,
-      language: "es",
-    },
-  ];
+  }> = [];
+  for (const language of TOPIC_BOOK_LOCALES) {
+    inserts.push(
+      {
+        sku: pc.skuStandardHardcover10x10,
+        idCompositeStyle: standardCompositeId,
+        finishType: pc.finishMatte,
+        coverType: pc.coverHard,
+        language,
+      },
+      {
+        sku: pc.skuPremiumLayflat10x10,
+        idCompositeStyle: premiumCompositeId,
+        finishType: pc.finishMatteEmbossed,
+        coverType: pc.coverHardLayflat,
+        language,
+      }
+    );
+  }
 
   for (const ins of inserts) {
     const title = optionTitle(ins.sku, ins.language, pc.skuPremiumLayflat10x10);
@@ -243,7 +275,9 @@ async function processTopic(
       ]
     );
   }
-  console.log(`Topic ${idTopic}: created TopicBookOptions (en/es × standard/premium).`);
+  console.log(
+    `Topic ${idTopic}: created TopicBookOptions (${TOPIC_BOOK_LOCALES.join("/")} × standard/premium).`
+  );
 }
 
 /**
