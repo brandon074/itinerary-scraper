@@ -154,14 +154,24 @@ interface VbItinerarySailingsResponse {
   }>;
 }
 
+/** Package /events payload — times often live in `portInfo.dailySchedule`, not `title`. */
+interface VbPackageEvent {
+  eventType?: string;
+  date?: string;
+  order?: number;
+  title?: string;
+  portInfo?: {
+    dailySchedule?: string;
+    isEmbarkation?: boolean;
+    isDisembarkation?: boolean;
+    isTender?: boolean;
+    code?: string;
+  };
+}
+
 interface VbPackageEventDay {
   day?: number;
-  events?: Array<{
-    eventType?: string;
-    date?: string;
-    order?: number;
-    title?: string;
-  }>;
+  events?: VbPackageEvent[];
 }
 
 function sleep(ms: number): Promise<void> {
@@ -306,6 +316,32 @@ function hhmmFromIso(value?: string): string | undefined {
   return time === "00:00" ? undefined : time;
 }
 
+function hhmmFromAmPmParts(h: string, mm: string, apRaw: string): string {
+  let hh = parseInt(h, 10);
+  const ap = apRaw.toUpperCase();
+  if (hh === 12) hh = 0;
+  if (ap === "PM") hh += 12;
+  return `${String(hh).padStart(2, "0")}:${mm}`;
+}
+
+function hhmmFromText(value?: string): string | undefined {
+  if (!value) return undefined;
+  const m = value.match(/(\d{1,2}):(\d{2})\s*([AaPp][Mm])/);
+  if (!m) return undefined;
+  return hhmmFromAmPmParts(m[1], m[2], m[3]);
+}
+
+/** All clock times in order, e.g. "7:00 AM - 5:00 PM" → ["07:00","17:00"]. */
+function allHhmmFromText(value: string): string[] {
+  const out: string[] = [];
+  const re = /(\d{1,2}):(\d{2})\s*([AaPp][Mm])/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(value)) !== null) {
+    out.push(hhmmFromAmPmParts(m[1], m[2], m[3]));
+  }
+  return out;
+}
+
 function addDays(iso: string, n: number): string {
   const [y, m, d] = iso.split("-").map(Number);
   return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
@@ -422,9 +458,47 @@ function buildPortCallsFromEvents(days: VbPackageEventDay[]): PortCall[] {
     // Only true for real sea days — not every non-PORT day (land/cruisetour legs use other types).
     const et = (primary.eventType ?? "").toUpperCase();
     const isSeaDay = et === "AT_SEA" || isSeaLabel(primary.title);
-    const timeEvents = events
-      .map((e) => hhmmFromIso(e.date))
-      .filter((t): t is string => Boolean(t));
+    const timed = events
+      .map((e) => ({
+        time: hhmmFromIso(e.date) ?? hhmmFromText(e.title),
+        title: (e.title ?? "").toUpperCase(),
+      }))
+      .filter((x): x is { time: string; title: string } => Boolean(x.time));
+    const timeEvents = timed.map((x) => x.time);
+    const embark = timed.find((x) => x.title.includes("EMBARK"))?.time;
+    const debark = timed.find((x) =>
+      x.title.includes("DEBARK") || x.title.includes("DISEMBARK")
+    )?.time;
+
+    // API puts "7:00 AM - 5:00 PM" in portInfo.dailySchedule (see Cozumel); title has no range.
+    let rangeArrival: string | undefined;
+    let rangeDeparture: string | undefined;
+    let scheduleEmbarkOnly: string | undefined;
+    let scheduleDebarkOnly: string | undefined;
+    for (const e of events) {
+      const sched = e.portInfo?.dailySchedule?.trim();
+      if (!sched) continue;
+      const fromSched = allHhmmFromText(sched);
+      if (fromSched.length >= 2) {
+        rangeArrival = fromSched[0];
+        rangeDeparture = fromSched[fromSched.length - 1];
+        break;
+      }
+      if (fromSched.length === 1) {
+        if (e.portInfo?.isEmbarkation) scheduleEmbarkOnly = fromSched[0];
+        if (e.portInfo?.isDisembarkation) scheduleDebarkOnly = fromSched[0];
+      }
+    }
+    if (!rangeArrival || !rangeDeparture) {
+      for (const e of events) {
+        const fromTitle = allHhmmFromText(e.title ?? "");
+        if (fromTitle.length >= 2) {
+          rangeArrival = fromTitle[0];
+          rangeDeparture = fromTitle[fromTitle.length - 1];
+          break;
+        }
+      }
+    }
 
     const call: PortCall = {
       day: d.day ?? (out.length + 1),
@@ -433,7 +507,18 @@ function buildPortCallsFromEvents(days: VbPackageEventDay[]): PortCall[] {
       isSeaDay,
     };
 
-    if (timeEvents.length >= 2) {
+    if (rangeArrival && rangeDeparture) {
+      call.arrival = rangeArrival;
+      call.departure = rangeDeparture;
+    } else if (scheduleEmbarkOnly) {
+      call.departure = scheduleEmbarkOnly;
+    } else if (scheduleDebarkOnly) {
+      call.arrival = scheduleDebarkOnly;
+    } else if (embark) {
+      call.departure = embark;
+    } else if (debark) {
+      call.arrival = debark;
+    } else if (timeEvents.length >= 2) {
       call.arrival = timeEvents[0];
       call.departure = timeEvents[timeEvents.length - 1];
     } else if (timeEvents.length === 1) {

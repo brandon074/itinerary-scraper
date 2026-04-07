@@ -18,7 +18,11 @@ import type { DbData } from "./db";
 import { computeDiff } from "./compare";
 import { formatDiffReport, printDiffReport } from "./report";
 import { runTopicBookOptions } from "../topic-book-options";
-import { lindbladShipTopicEntityForSync } from "../lines/lindblad";
+import {
+  lindbladExternalIdPrefixForShip,
+  lindbladPrefixedExternalId,
+  lindbladStripKnownExternalPrefix,
+} from "../lines/lindblad";
 import { portTimezone } from "./timezones";
 import { localToUtcDateTime } from "./utcToLocal";
 import type {
@@ -229,14 +233,7 @@ export async function runDiff(options: DiffOptions): Promise<DiffResult> {
       for (const u of newSailingCreates) {
         console.log(`  ${u.description}`);
       }
-      const lindbladShipTe = lindbladShipTopicEntityForSync();
-      const createdCount = await applyNewSailingCreates(
-        dbConfig,
-        newSailingCreates,
-        lineId === "lindblad" && lindbladShipTe
-          ? { shipTopicEntity: lindbladShipTe }
-          : undefined
-      );
+      const createdCount = await applyNewSailingCreates(dbConfig, newSailingCreates);
       console.log(`  → Created ${createdCount} new sailing(s).`);
     } else {
       console.log("\nNo new sailings to create.");
@@ -818,12 +815,15 @@ function buildNewSailingCreates(
       continue;
     }
 
-    if (
-      lineId === "lindblad" &&
-      s.externalID?.trim() &&
-      existingExternalIds.has(s.externalID.trim())
-    ) {
-      continue;
+    if (lineId === "lindblad" && s.externalID?.trim()) {
+      const raw = s.externalID.trim();
+      const normalized = lindbladPrefixedExternalId(
+        s.shipName,
+        lindbladStripKnownExternalPrefix(raw)
+      );
+      if (existingExternalIds.has(normalized) || existingExternalIds.has(raw)) {
+        continue;
+      }
     }
 
     let nonSeaPorts = s.ports
@@ -837,40 +837,27 @@ function buildNewSailingCreates(
       }
     }
 
-    if (nonSeaPorts.length === 0) continue;
+    if (nonSeaPorts.length === 0 && lineId !== "lindblad") continue;
 
     if (lineId === "lindblad") {
-      const embarkPort = scrapedEmbarkPort(s.ports, s.departurePort || nonSeaPorts[0]!.port);
-      const debarkPort = scrapedDebarkPort(
-        s.ports,
-        nonSeaPorts[nonSeaPorts.length - 1]?.port
-      );
-      const startDateTime = literalUtcDateTime(s.departureDate, "00:00");
-      const endDateTime = literalUtcDateTime(s.returnDate, "23:59");
-      const ports = collapseConsecutiveSamePortRows(
-        nonSeaPorts.map((p) => ({
-          title: p.port,
-          startDateTime: null as Date | null,
-          endDateTime: null as Date | null,
-        }))
-      );
-      const startLocation = embarkPort || nonSeaPorts[0]!.port;
-      const endLocation =
-        debarkPort ||
-        nonSeaPorts[nonSeaPorts.length - 1]?.port ||
-        startLocation;
-
+      const vendorRaw = s.externalID?.trim() ?? "";
       let externalID: string;
-      if (s.externalID?.trim()) {
+      if (vendorRaw) {
+        const base = lindbladPrefixedExternalId(
+          s.shipName,
+          lindbladStripKnownExternalPrefix(vendorRaw)
+        );
         externalID = allocateExternalId(
-          s.externalID.trim(),
+          base,
           allocatedExternalIds,
           existingExternalIds
         );
       } else {
         const shipKey = s.shipName.toLowerCase().trim();
         const prefix =
-          externalIdPrefixByShip.get(shipKey) ?? fallbackShipPrefix(s.shipName);
+          lindbladExternalIdPrefixForShip(s.shipName) ??
+          externalIdPrefixByShip.get(shipKey) ??
+          fallbackShipPrefix(s.shipName);
         const baseExternalID = `${prefix}${yymmdd(s.departureDate)}`;
         externalID = allocateExternalId(
           baseExternalID,
@@ -879,18 +866,21 @@ function buildNewSailingCreates(
         );
       }
 
+      const startDateTime = literalUtcDateTime(s.departureDate, "00:00");
+      const endDateTime = literalUtcDateTime(s.returnDate, "23:59");
+
       updates.push({
         shipName: s.shipName,
         departureDate: s.departureDate,
         title: s.itineraryName,
         startDateTime,
         endDateTime,
-        startLocation,
-        endLocation,
+        startLocation: "",
+        endLocation: "",
         externalID,
-        ports,
+        ports: [],
         description:
-          `[${s.shipName}] ${s.departureDate}: create Topic "${s.itineraryName}" (externalID=${externalID}) with ${ports.length} port call(s) [Lindblad: UTC date-only, null port times]`,
+          `[${s.shipName}] ${s.departureDate}: create Topic "${s.itineraryName}" (externalID=${externalID}) [Lindblad: Topic only, no TopicItems]`,
       });
       continue;
     }

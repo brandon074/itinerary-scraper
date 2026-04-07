@@ -19,6 +19,66 @@ export const lindbladExpeditionsTargetShipNames: readonly string[] = [
   "National Geographic Venture",
 ];
 
+/**
+ * `Topic.externalID` = ship label + vendor departure id (Algolia `departureId`).
+ * Match full TopicEntity titles from expeditions.com / Algolia.
+ */
+const LINDBLAD_EXTERNAL_ID_PREFIX_BY_SHIP_LOWER: Readonly<Record<string, string>> = {
+  "national geographic delfina": "DE",
+  "national geographic endeavour ii": "ENDE",
+  "national geographic endurance": "ED",
+  "national geographic explorer": "EX",
+  "national geographic gemini": "GE",
+  "national geographic islander ii": "IS",
+  "national geographic orion": "OR",
+  "national geographic quest": "QU",
+  "national geographic resolution": "RE",
+  "national geographic sea bird": "SB",
+  "national geographic sea lion": "SL",
+  "national geographic venture": "VE",
+};
+
+const LINDBLAD_EXTERNAL_PREFIXES_SORTED = [
+  ...new Set(Object.values(LINDBLAD_EXTERNAL_ID_PREFIX_BY_SHIP_LOWER)),
+].sort((a, b) => b.length - a.length);
+
+export function lindbladExternalIdPrefixForShip(shipName: string): string | undefined {
+  const key = shipName.toLowerCase().trim();
+  const direct = LINDBLAD_EXTERNAL_ID_PREFIX_BY_SHIP_LOWER[key];
+  if (direct) return direct;
+  if (key === "national geographic endeavour 2") {
+    return LINDBLAD_EXTERNAL_ID_PREFIX_BY_SHIP_LOWER["national geographic endeavour ii"];
+  }
+  if (key === "national geographic islander 2") {
+    return LINDBLAD_EXTERNAL_ID_PREFIX_BY_SHIP_LOWER["national geographic islander ii"];
+  }
+  return undefined;
+}
+
+/** Remove a known Lindblad letter prefix so we can re-prefix for the correct ship. */
+export function lindbladStripKnownExternalPrefix(id: string): string {
+  const t = id.trim();
+  if (!t) return t;
+  const upper = t.toUpperCase();
+  for (const p of LINDBLAD_EXTERNAL_PREFIXES_SORTED) {
+    if (upper.startsWith(p)) return t.slice(p.length);
+  }
+  return t;
+}
+
+/** Prefix vendor `departureId` for DB `Topic.externalID`. Unknown ship → return trimmed vendor id only. */
+export function lindbladPrefixedExternalId(
+  shipName: string,
+  vendorDepartureId: string
+): string {
+  const raw = vendorDepartureId.trim();
+  if (!raw) return raw;
+  const prefix = lindbladExternalIdPrefixForShip(shipName);
+  if (!prefix) return raw;
+  const body = lindbladStripKnownExternalPrefix(raw);
+  return `${prefix}${body}`;
+}
+
 export const lindbladConfig: CruiseLineConfig = {
   id: "lindblad",
   displayName: "Lindblad Expeditions",
@@ -42,13 +102,8 @@ export const lindbladConfig: CruiseLineConfig = {
 };
 
 /**
- * PHP parity for `TopicEntity`: cruise ship rows used `defaultTheme` (e.g. 501) and a
- * non-zero `type` (TOPIC_ENTITY_TYPE_CRUISE). Set env when applying to a DB that matches
- * the old Excel sync:
- *   LINDBLAD_SHIP_ENTITY_TYPE=<int>   (required to use theme-aware ship entities)
- *   LINDBLAD_SHIP_DEFAULT_THEME=501   (optional, default 501)
- *
- * When `LINDBLAD_SHIP_ENTITY_TYPE` is unset, apply uses generic type-0 ships like other lines.
+ * Legacy: cruise-ship `TopicEntity` type/theme for PHP-era DBs. Apply no longer passes this
+ * for Lindblad (generic type-0 ship entity + no TopicItem rows on create).
  */
 export function lindbladShipTopicEntityForSync():
   | { type: number; defaultTheme: number }

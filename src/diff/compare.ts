@@ -15,25 +15,23 @@ import type {
 import type { DbData } from "./db";
 import { portTimezone } from "./timezones";
 import { utcToLocalDateStr, utcToLocalTimeStr } from "./utcToLocal";
+import { normalizePortCity, portNamesMatch } from "./port-name-match";
 
 const logger = pino({ level: process.env.LOG_LEVEL ?? "info" });
 
 // ─── Helpers ────────────────────────────────────────────────────────
 
 /**
- * Composite key for matching sailings: "ship name (lower)|YYYY-MM-DD".
- *
- * When `timezone` is supplied the Date is converted to local time before
- * extracting the date portion (prevents off-by-one when a UTC midnight
- * crossing differs from the local date).
+ * Layer-1 identity key: ship | embark calendar date | start port | end port.
+ * No clock times — scrape `departureDate` vs DB `Topic.startDateTime` date (±1 day via fuzzy stage).
+ * When `departureDate` is a Date and `timezone` is set, date is local to that zone.
  */
 function sailingKey(
   shipName: string,
   departureDate: string | Date,
   timezone?: string,
   departureLocation?: string,
-  endLocation?: string,
-  endTime?: string
+  endLocation?: string
 ): string {
   const name = shipName.toLowerCase().trim();
   let dep: string;
@@ -46,65 +44,7 @@ function sailingKey(
   }
   const depLoc = normalizePortCity((departureLocation ?? "").trim());
   const endLoc = normalizePortCity((endLocation ?? "").trim());
-  const endClock = (endTime ?? "").trim();
-  return `${name}|${dep}|${depLoc}|${endLoc}|${endClock}`;
-}
-
-/**
- * Extract the first "city" segment from a port name for fuzzy matching.
- * "Cozumel, Mexico, Riviera Maya" → "cozumel"
- * '"Fun Day" at Sea' → "fun day at sea"
- */
-function normalizePortCity(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/["']/g, "")
-    .split(",")[0]
-    .trim();
-}
-
-/**
- * Check whether two port names refer to the same place.
- * Handles cases where the DB stores a short name (e.g. "Puerto Plata")
- * and the scraper returns a verbose name (e.g. "Puerto Plata-Amber Cove, Dominicana").
- *
- * Strategy:
- *  1. Exact match on normalizePortCity (first comma segment, lowercased).
- *  2. Strip periods/hyphens and check if the shorter name is a prefix or
- *     substring of the longer full-text (handles "St. Thomas" vs
- *     "St Thomas Island USVI, Charlotte Amalie, US Virgin Islands").
- *  3. Check if either normalized city contains the other as a substring
- *     (handles parenthetical variants like "Road Town (Tortola)" matching
- *     "Tortola Island BVI, Road Town, UK Virgin Islands").
- */
-function portNamesMatch(dbName: string, scrapedName: string): boolean {
-  const dbCity = normalizePortCity(dbName);
-  const scCity = normalizePortCity(scrapedName);
-  if (dbCity === scCity) return true;
-
-  // Strip periods for "St." vs "St" comparisons, collapse whitespace
-  const strip = (s: string) => s.replace(/\./g, "").replace(/\s+/g, " ");
-  const dbStripped = strip(dbCity);
-  const scStripped = strip(scCity);
-  if (dbStripped === scStripped) return true;
-
-  // Check if DB city is a prefix/substring of the full scraped name (lowercased)
-  // Require minimum 4 chars to avoid false matches (e.g. "San" matching "San Diego")
-  const scFull = strip(scrapedName.toLowerCase().replace(/["']/g, ""));
-  if (dbStripped.length >= 4 && scFull.includes(dbStripped)) return true;
-
-  // Check if scraped city is a prefix/substring of the full DB name (lowercased)
-  const dbFull = strip(dbName.toLowerCase().replace(/["']/g, ""));
-  if (scStripped.length >= 4 && dbFull.includes(scStripped)) return true;
-
-  // Check parenthetical content: extract "Tortola" from "Road Town (Tortola)"
-  const parenMatch = dbName.match(/\(([^)]+)\)/);
-  if (parenMatch) {
-    const inside = strip(parenMatch[1].toLowerCase());
-    if (inside.length >= 4 && scFull.includes(inside)) return true;
-  }
-
-  return false;
+  return `${name}|${dep}|${depLoc}|${endLoc}`;
 }
 
 /** Check whether a DB port call title represents a sea day or navigational entry. */
@@ -693,19 +633,52 @@ function sortSailingFieldDiffs(diffs: FieldDiff[]): void {
   diffs.sort((a, b) => rank(a.field) - rank(b.field));
 }
 
+/**
+ * Calendar date from `Topic.startDateTime` as stored (UTC date component of ISO string).
+ * Lindblad sync intentionally does not convert via port timezone — only this vs scrape YYYY-MM-DD.
+ */
+function topicStartDateUtcYmd(startDateTime: Date): string {
+  return startDateTime.toISOString().split("T")[0];
+}
+
 function compareSailingFields(
   dbSailing: DbSailing,
   scraped: Sailing,
-  dbShipDisplayName: string
+  dbShipDisplayName: string,
+  options?: { minimalTitleAndStartDateOnly?: boolean }
 ): FieldDiff[] {
-  const diffs: FieldDiff[] = [];
+  const minimalTitleAndStartDateOnly = !!options?.minimalTitleAndStartDateOnly;
   const firstPlace = scrapedFirstPlace(scraped.ports);
   const lastPlace = scrapedLastPlace(scraped.ports);
+  const scrapedStartDate = firstPlace?.date || scraped.departureDate;
+
+  // Lindblad: only `Topic.startDateTime` (date) + `Topic.title` vs scrape; no timezone shift, no ship diff.
+  if (minimalTitleAndStartDateOnly) {
+    const diffs: FieldDiff[] = [];
+    const dbYmd = topicStartDateUtcYmd(dbSailing.startDateTime);
+    if (dbYmd !== scrapedStartDate) {
+      diffs.push({
+        field: "departureDate",
+        dbValue: dbYmd,
+        scrapedValue: scrapedStartDate,
+      });
+    }
+    if (dbSailing.title.trim().toLowerCase() !== scraped.itineraryName.trim().toLowerCase()) {
+      diffs.push({
+        field: "itineraryName",
+        dbValue: dbSailing.title,
+        scrapedValue: scraped.itineraryName,
+      });
+    }
+    sortSailingFieldDiffs(diffs);
+    return diffs;
+  }
+
+  const diffs: FieldDiff[] = [];
   const embarkPort = (firstPlace?.port || scrapedEmbarkPort(scraped.ports, scraped.departurePort)).trim();
   const debarkPort = (lastPlace?.port || scrapedDebarkPort(scraped.ports)).trim();
-  const scrapedStartDate = firstPlace?.date || scraped.departureDate;
-  const scrapedStartTime = firstPlace?.departure || "00:00";
-  const scrapedEndTime = lastPlace?.arrival || "23:59";
+  const scrapedStartTime = firstPlace?.departure ?? null;
+  const scrapedEndTime = lastPlace?.arrival ?? null;
   const dbEmbark = dbEmbarkPort(dbSailing);
   const dbDebark = dbDebarkPort(dbSailing);
   const dbEmbarkPc = dbEmbarkRow(dbSailing);
@@ -725,8 +698,12 @@ function compareSailingFields(
     });
   }
 
-  // Identity: embark date (local to departure port)
-  const dbDepartureDate = utcToLocalDateStr(dbEmbarkDt, departureTz);
+  // Identity: embark date
+  // If DB has no explicit embark time on the first leg, treat Topic.startDateTime as date-only
+  // and do not timezone-shift it (prevents false previous-day drift at 00:00 UTC).
+  const dbDepartureDate = dbEmbarkPc?.endDateTime
+    ? utcToLocalDateStr(dbEmbarkDt, departureTz)
+    : dbSailing.startDateTime.toISOString().split("T")[0];
   if (dbDepartureDate !== scrapedStartDate) {
     diffs.push({
       field: "departureDate",
@@ -739,32 +716,36 @@ function compareSailingFields(
   const parsed = parseTopicTitle(dbSailing.title);
 
   // Compare departure time (only if scraped value is available)
-  const dbDepartureTime = dbEmbarkPc?.endDateTime
-    ? utcToLocalTimeStr(dbEmbarkDt, departureTz)
-    : utcClockHhmm(dbSailing.startDateTime);
-  if (dbDepartureTime !== scrapedStartTime) {
-    diffs.push({
-      field: "departureTime",
-      dbValue: dbDepartureTime,
-      scrapedValue: scrapedStartTime,
-    });
+  if (scrapedStartTime) {
+    const dbDepartureTime = dbEmbarkPc?.endDateTime
+      ? utcToLocalTimeStr(dbEmbarkDt, departureTz)
+      : utcClockHhmm(dbSailing.startDateTime);
+    if (dbDepartureTime !== scrapedStartTime) {
+      diffs.push({
+        field: "departureTime",
+        dbValue: dbDepartureTime,
+        scrapedValue: scrapedStartTime,
+      });
+    }
   }
 
   // Compare disembark time using endpoint rule:
   // - scrape: arrival-only leg
   // - DB: startDateTime-only TopicItem
-  const dbReturnTime = dbDebarkPc?.startDateTime
-    ? utcToLocalTimeStr(
-        dbDebarkDt,
-        portTimezone(debarkPort || dbDebark || embarkPort)
-      )
-    : utcClockHhmm(dbSailing.endDateTime);
-  if (dbReturnTime !== scrapedEndTime) {
-    diffs.push({
-      field: "returnTime",
-      dbValue: dbReturnTime,
-      scrapedValue: scrapedEndTime,
-    });
+  if (scrapedEndTime) {
+    const dbReturnTime = dbDebarkPc?.startDateTime
+      ? utcToLocalTimeStr(
+          dbDebarkDt,
+          portTimezone(debarkPort || dbDebark || embarkPort)
+        )
+      : utcClockHhmm(dbSailing.endDateTime);
+    if (dbReturnTime !== scrapedEndTime) {
+      diffs.push({
+        field: "returnTime",
+        dbValue: dbReturnTime,
+        scrapedValue: scrapedEndTime,
+      });
+    }
   }
 
   // Compare duration — SKIPPED.
@@ -816,6 +797,7 @@ export function computeDiff(
   dbData: DbData
 ): DiffResult {
   const { ships: dbShips, sailings: dbSailings, shipById } = dbData;
+  const minimalTitleAndStartDateOnly = /lindblad/i.test(cruiseLine);
 
   // ── 1. Detect new ships ──
   const scrapedShipNames = scrapeResult.ships;
@@ -828,9 +810,8 @@ export function computeDiff(
   }
 
   // ── 3. Group DB sailings by key (level-1 identity) ──
-  // ship + embark date + embark port + end port + end time
-  // Keep all rows per key; multiple product variants can share the same
-  // ship + embark date + embark port but differ in itinerary/ports.
+  // ship + Topic.startDateTime calendar date (UTC YYYY-MM-DD from ISO string) + embark port + end port.
+  // Lindblad: ports omitted from key; date is not timezone-adjusted. ±1 day fuzzy match is off for Lindblad.
   const dbGroups = new Map<string, DbSailing[]>();
   for (const ds of dbSailings) {
     const shipName = shipNameById.get(ds.idTopicEntity);
@@ -839,24 +820,19 @@ export function computeDiff(
     // DB startLocation is the source of truth for embark location identity.
     // Topic.title may contain "From ... to ..." as part of itinerary text and
     // can be mis-parsed by parseTopicTitle().
-    const departureLocation = dbEmbarkPort(ds) || ds.startLocation || parsed?.departurePort || "";
-    const endLocation = dbDebarkPort(ds) || ds.endLocation || "";
-    // Use departure location for timezone lookup (embark local date identity).
-    const departureTz = departureLocation
-      ? portTimezone(departureLocation)
-      : "America/New_York";
-    const endTz = portTimezone(endLocation || departureLocation);
-    const debarkPc = dbDebarkRow(ds);
-    const endTime = debarkPc?.startDateTime
-      ? utcToLocalTimeStr(dbDebarkDateTime(ds), endTz)
-      : utcClockHhmm(ds.endDateTime);
+    const departureLocation = minimalTitleAndStartDateOnly
+      ? ""
+      : (dbEmbarkPort(ds) || ds.startLocation || parsed?.departurePort || "");
+    const endLocation = minimalTitleAndStartDateOnly
+      ? ""
+      : (dbDebarkPort(ds) || ds.endLocation || "");
+    const topicStartYmd = topicStartDateUtcYmd(ds.startDateTime);
     const key = sailingKey(
       shipName,
-      dbEmbarkDateTime(ds),
-      departureTz,
+      topicStartYmd,
+      undefined,
       departureLocation,
-      endLocation,
-      endTime
+      endLocation
     );
     const list = dbGroups.get(key) ?? [];
     list.push(ds);
@@ -868,17 +844,17 @@ export function computeDiff(
   for (const ss of scrapeResult.sailings) {
     const firstPlace = scrapedFirstPlace(ss.ports);
     const lastPlace = scrapedLastPlace(ss.ports);
-    const embarkPort = scrapedEmbarkPort(ss.ports, ss.departurePort);
+    const embarkPort = minimalTitleAndStartDateOnly
+      ? ""
+      : scrapedEmbarkPort(ss.ports, ss.departurePort);
     const embarkDate = firstPlace?.date || ss.departureDate;
-    const endPort = scrapedDebarkPort(ss.ports);
-    const endTime = lastPlace?.arrival || "23:59";
+    const endPort = minimalTitleAndStartDateOnly ? "" : scrapedDebarkPort(ss.ports);
     const key = sailingKey(
       ss.shipName,
       embarkDate,
       undefined,
       embarkPort,
-      endPort,
-      endTime
+      endPort
     );
     const list = scrapedGroups.get(key) ?? [];
     list.push(ss);
@@ -907,13 +883,12 @@ export function computeDiff(
     dep: string;
     depLoc: string;
     endLoc: string;
-    endTime: string;
   } | null {
-    const [ship, dep, depLoc, endLoc, endTime] = key.split("|");
-    if (!ship || !dep || depLoc == null || endLoc == null || endTime == null) {
+    const [ship, dep, depLoc, endLoc] = key.split("|");
+    if (!ship || !dep || depLoc == null || endLoc == null) {
       return null;
     }
-    return { ship, dep, depLoc, endLoc, endTime };
+    return { ship, dep, depLoc, endLoc };
   }
 
   function shiftedDepartureKey(key: string, offsetDays: number): string | null {
@@ -923,7 +898,7 @@ export function computeDiff(
     if (Number.isNaN(d.getTime())) return null;
     d.setUTCDate(d.getUTCDate() + offsetDays);
     const shifted = d.toISOString().split("T")[0];
-    return `${parts.ship}|${shifted}|${parts.depLoc}|${parts.endLoc}|${parts.endTime}`;
+    return `${parts.ship}|${shifted}|${parts.depLoc}|${parts.endLoc}`;
   }
 
   const dbKeyParts = [...dbGroups.keys()]
@@ -957,10 +932,6 @@ export function computeDiff(
     if (sameEndPort.length === 0) {
       return `End port mismatch. DB end ports: ${quotedList(sameEmbarkPort.map((k) => k.parts.endLoc))}; scrape "${sp.endLoc}".`;
     }
-    const sameEndTime = sameEndPort.filter((k) => k.parts.endTime === sp.endTime);
-    if (sameEndTime.length === 0) {
-      return `End time mismatch. DB end times: ${quotedList(sameEndPort.map((k) => k.parts.endTime))}; scrape "${sp.endTime}".`;
-    }
     return "Level-1 key matched, but no remaining DB row after same-key pairing.";
   }
 
@@ -970,6 +941,40 @@ export function computeDiff(
     scrapedList: Sailing[],
     keyMatch: "exact" | "fuzzy_departure"
   ): { remainingDb: DbSailing[]; remainingScraped: Sailing[] } {
+    if (minimalTitleAndStartDateOnly) {
+      const dbUnused = dbList.map((_, i) => i);
+      const usedDb = new Set<number>();
+      const usedScraped = new Set<number>();
+      // Prefer exact title pairing within same identity bucket.
+      for (let si = 0; si < scrapedList.length; si++) {
+        const scrapedTitle = scrapedList[si].itineraryName.trim().toLowerCase();
+        for (const di of dbUnused) {
+          if (usedDb.has(di)) continue;
+          if (dbList[di].title.trim().toLowerCase() === scrapedTitle) {
+            usedDb.add(di);
+            usedScraped.add(si);
+            matchedPairs.push({ key, db: dbList[di], scraped: scrapedList[si], keyMatch });
+            break;
+          }
+        }
+      }
+      const remainingDb = dbList.filter((_, i) => !usedDb.has(i));
+      const remainingScraped = scrapedList.filter((_, i) => !usedScraped.has(i));
+      const pairCount = Math.min(remainingDb.length, remainingScraped.length);
+      for (let i = 0; i < pairCount; i++) {
+        matchedPairs.push({
+          key,
+          db: remainingDb[i],
+          scraped: remainingScraped[i],
+          keyMatch,
+        });
+      }
+      return {
+        remainingDb: remainingDb.slice(pairCount),
+        remainingScraped: remainingScraped.slice(pairCount),
+      };
+    }
+
     // Build comparable sequence signatures after normalization.
     const dbSig = dbList.map((db) =>
       dbComparableSequenceLines(
@@ -1047,39 +1052,42 @@ export function computeDiff(
   }
 
   // Stage B: fuzzy ±1-day embark-date matching for unmatched strict-key groups.
-  const residualScrapedKeys = [...scrapedResidual.keys()];
-  for (const scrapedKey of residualScrapedKeys) {
-    const scrapedList = scrapedResidual.get(scrapedKey);
-    if (!scrapedList || scrapedList.length === 0) continue;
+  // Lindblad (minimal) uses exact calendar date only — off-by-one → new + removed, not fuzzy pair.
+  if (!minimalTitleAndStartDateOnly) {
+    const residualScrapedKeys = [...scrapedResidual.keys()];
+    for (const scrapedKey of residualScrapedKeys) {
+      const scrapedList = scrapedResidual.get(scrapedKey);
+      if (!scrapedList || scrapedList.length === 0) continue;
 
-    let matchedDbKey: string | null = null;
-    for (const offset of [-1, 1]) {
-      const candidate = shiftedDepartureKey(scrapedKey, offset);
-      if (!candidate) continue;
-      const dbList = dbResidual.get(candidate);
-      if (dbList && dbList.length > 0) {
-        matchedDbKey = candidate;
-        logger.warn(
-          { scrapedKey, matchedKey: candidate, offsetDays: offset },
-          "Fuzzy ±1 day match used — scraped and DB departure dates differ by %d day(s)",
-          Math.abs(offset)
-        );
-        break;
+      let matchedDbKey: string | null = null;
+      for (const offset of [-1, 1]) {
+        const candidate = shiftedDepartureKey(scrapedKey, offset);
+        if (!candidate) continue;
+        const dbList = dbResidual.get(candidate);
+        if (dbList && dbList.length > 0) {
+          matchedDbKey = candidate;
+          logger.warn(
+            { scrapedKey, matchedKey: candidate, offsetDays: offset },
+            "Fuzzy ±1 day match used — scraped and DB departure dates differ by %d day(s)",
+            Math.abs(offset)
+          );
+          break;
+        }
       }
-    }
 
-    if (!matchedDbKey) continue;
-    const dbList = dbResidual.get(matchedDbKey) ?? [];
-    const rem = pairWithinKey(scrapedKey, dbList, scrapedList, "fuzzy_departure");
-    if (rem.remainingDb.length > 0) {
-      dbResidual.set(matchedDbKey, rem.remainingDb);
-    } else {
-      dbResidual.delete(matchedDbKey);
-    }
-    if (rem.remainingScraped.length > 0) {
-      scrapedResidual.set(scrapedKey, rem.remainingScraped);
-    } else {
-      scrapedResidual.delete(scrapedKey);
+      if (!matchedDbKey) continue;
+      const dbList = dbResidual.get(matchedDbKey) ?? [];
+      const rem = pairWithinKey(scrapedKey, dbList, scrapedList, "fuzzy_departure");
+      if (rem.remainingDb.length > 0) {
+        dbResidual.set(matchedDbKey, rem.remainingDb);
+      } else {
+        dbResidual.delete(matchedDbKey);
+      }
+      if (rem.remainingScraped.length > 0) {
+        scrapedResidual.set(scrapedKey, rem.remainingScraped);
+      } else {
+        scrapedResidual.delete(scrapedKey);
+      }
     }
   }
 
@@ -1116,12 +1124,18 @@ export function computeDiff(
     const scraped = pair.scraped;
     const dbShipName = shipNameById.get(db.idTopicEntity) ?? scraped.shipName;
 
-    const fieldDiffs = compareSailingFields(db, scraped, dbShipName);
-    fieldDiffs.push(
-      ...compareNormalizedItinerarySequence(db.portCalls, scraped.ports)
-    );
+    const fieldDiffs = compareSailingFields(db, scraped, dbShipName, {
+      minimalTitleAndStartDateOnly,
+    });
+    if (!minimalTitleAndStartDateOnly) {
+      fieldDiffs.push(
+        ...compareNormalizedItinerarySequence(db.portCalls, scraped.ports)
+      );
+    }
     sortSailingFieldDiffs(fieldDiffs);
-    const portCallDiffs = comparePortCalls(db.portCalls, scraped.ports);
+    const portCallDiffs = minimalTitleAndStartDateOnly
+      ? []
+      : comparePortCalls(db.portCalls, scraped.ports);
 
     if (fieldDiffs.length > 0 || portCallDiffs.length > 0) {
       const [, date] = pair.key.split("|");

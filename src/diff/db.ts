@@ -4,6 +4,7 @@ import {
   GetSecretValueCommand,
 } from "@aws-sdk/client-secrets-manager";
 import { fromSSO } from "@aws-sdk/credential-provider-sso";
+import { portNamesMatch } from "./port-name-match";
 import type {
   DbConfig,
   DbShip,
@@ -557,12 +558,10 @@ export async function applyPortCallReplacements(
 
       for (let i = 0; i < update.ports.length; i++) {
         const port = update.ports[i];
-        const baseTagId = await getOrCreateBasePortTagId(conn, port.title);
         const idTopicEntity = await getOrCreatePortTopicEntity(
           conn,
           portEntityType,
-          port.title,
-          baseTagId
+          port.title
         );
         const hasDuplicate = update.ports.some((p, idx) => idx !== i && p.title === port.title);
         const idTag = await resolvePortItemTagId(conn, port.title, hasDuplicate, counters);
@@ -646,12 +645,10 @@ export async function applyNewSailingCreates(
 
       for (let i = 0; i < update.ports.length; i++) {
         const port = update.ports[i];
-        const baseTagId = await getOrCreateBasePortTagId(conn, port.title);
         const idTopicEntity = await getOrCreatePortTopicEntity(
           conn,
           portEntityType,
-          port.title,
-          baseTagId
+          port.title
         );
         const hasDuplicate = update.ports.some((p, idx) => idx !== i && p.title === port.title);
         const idTag = await resolvePortItemTagId(conn, port.title, hasDuplicate, counters);
@@ -864,22 +861,34 @@ async function getOrCreateShipTopicEntity(
   return insertResult.insertId;
 }
 
+type CachedPortEntity = { id: number; title: string };
+const portEntityCacheByType = new Map<number, CachedPortEntity[]>();
+
+async function getPortEntitiesByType(
+  conn: mysql.Connection,
+  type: number
+): Promise<CachedPortEntity[]> {
+  const cached = portEntityCacheByType.get(type);
+  if (cached) return cached;
+
+  const [rows] = await conn.execute<mysql.RowDataPacket[]>(
+    "SELECT id, title FROM TopicEntity WHERE type = ?",
+    [type]
+  );
+  const loaded = rows.map((r) => ({
+    id: r.id as number,
+    title: r.title as string,
+  }));
+  portEntityCacheByType.set(type, loaded);
+  return loaded;
+}
+
 async function getOrCreatePortTopicEntity(
   conn: mysql.Connection,
   type: number,
-  title: string,
-  idTag: number
+  title: string
 ): Promise<number> {
-  // PHP parity: TopicEntity is keyed by type + title + idTag.
-  const [existing] = await conn.execute<mysql.RowDataPacket[]>(
-    "SELECT id FROM TopicEntity WHERE type = ? AND title = ? AND idTag = ? LIMIT 1",
-    [type, title, idTag]
-  );
-  if (existing.length > 0) {
-    return existing[0].id as number;
-  }
-
-  // Fallback for legacy rows that may exist without idTag set.
+  // Exact title match first.
   const [legacy] = await conn.execute<mysql.RowDataPacket[]>(
     "SELECT id FROM TopicEntity WHERE type = ? AND title = ? LIMIT 1",
     [type, title]
@@ -888,10 +897,19 @@ async function getOrCreatePortTopicEntity(
     return legacy[0].id as number;
   }
 
+  // Reuse equivalent existing entity when format differs.
+  const candidates = await getPortEntitiesByType(conn, type);
+  const equivalent = candidates.find((c) => portNamesMatch(c.title, title));
+  if (equivalent) {
+    return equivalent.id;
+  }
+
+  const idTag = await getOrCreateBasePortTagId(conn, title);
   const [insertResult] = await conn.execute<mysql.ResultSetHeader>(
     "INSERT INTO TopicEntity (type, title, idTag) VALUES (?, ?, ?)",
     [type, title, idTag]
   );
+  candidates.push({ id: insertResult.insertId, title });
   return insertResult.insertId;
 }
 

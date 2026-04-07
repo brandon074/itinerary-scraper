@@ -1,12 +1,9 @@
 /**
  * Lindblad Expeditions — scrape from expeditions.com public data.
  *
- * Algolia `prod_seaware_EXPEDITIONS` lists expeditions, ships, duration, prices, and
- * departures. Each `/expeditions/{slug}` page is fetched once per product to read
- * `__NEXT_DATA__` for **embark/disembark places only** (first itinerary’s start/end —
- * not the full day-by-day course).
- *
- * Throttle with `LINDBLAD_SCRAPE_DELAY_MS` (default 600) between expedition page requests.
+ * Algolia `prod_seaware_EXPEDITIONS` lists expeditions, ships, and departures.
+ * For sync we only need topic title + start date, so this scraper intentionally
+ * emits minimal sailing fields.
  *
  * Override Algolia via env: LINDBLAD_ALGOLIA_APP_ID, LINDBLAD_ALGOLIA_SEARCH_KEY,
  * LINDBLAD_ALGOLIA_INDEX (defaults match the live booking app).
@@ -19,8 +16,11 @@
 
 import { request } from "undici";
 import pino from "pino";
-import { lindbladExpeditionsTargetShipNames } from "./lines/lindblad";
-import type { CruiseLineConfig, PortCall, Sailing, ScrapeResult } from "./types";
+import {
+  lindbladExpeditionsTargetShipNames,
+  lindbladPrefixedExternalId,
+} from "./lines/lindblad";
+import type { CruiseLineConfig, Sailing, ScrapeResult } from "./types";
 
 const logger = pino({ level: process.env.LOG_LEVEL ?? "info" });
 
@@ -32,10 +32,6 @@ const USER_AGENT =
 const DEFAULT_ALGOLIA_APP_ID = "PRRU6FNC68";
 const DEFAULT_ALGOLIA_SEARCH_KEY = "9aac505f64d1e352f33780d96ab65b08";
 const DEFAULT_ALGOLIA_INDEX = "prod_seaware_EXPEDITIONS";
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 function algoliaConfig(): { appId: string; apiKey: string; index: string } {
   return {
@@ -143,129 +139,6 @@ function ymdFromUnixSeconds(sec: number): string {
   return new Date(sec * 1000).toISOString().slice(0, 10);
 }
 
-function addDaysYmd(ymd: string, add: number): string {
-  const [y, m, d] = ymd.split("-").map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d + add));
-  return dt.toISOString().slice(0, 10);
-}
-
-function durationDaysFromHit(hit: AlgoliaExpeditionHit): number {
-  const d = hit.duration;
-  return typeof d === "number" && d > 0 ? d : 1;
-}
-
-/** Start/end from CMS; bidirectional products may list two itineraries — we use the first. */
-interface ExpeditionEndpoints {
-  startPlace: string;
-  endPlace: string;
-  durationDays: number;
-}
-
-function contentfulString(v: unknown): string {
-  return typeof v === "string" ? v.trim() : "";
-}
-
-function extractNextDataJson(html: string): unknown | null {
-  const m = html.match(
-    /<script id="__NEXT_DATA__" type="application\/json">([^<]+)<\/script>/
-  );
-  if (!m) return null;
-  try {
-    return JSON.parse(m[1]!);
-  } catch {
-    return null;
-  }
-}
-
-function parseExpeditionEndpointsFromNextData(
-  data: unknown
-): ExpeditionEndpoints | null {
-  if (!data || typeof data !== "object") return null;
-  const root = data as Record<string, unknown>;
-  const props = root.props as Record<string, unknown> | undefined;
-  const pageProps = props?.pageProps as Record<string, unknown> | undefined;
-  const page = pageProps?.page as Record<string, unknown> | undefined;
-  const expedition = page?.expedition as Record<string, unknown> | undefined;
-  if (!expedition) return null;
-
-  const durationDays =
-    typeof expedition.duration === "number" && expedition.duration > 0
-      ? expedition.duration
-      : 1;
-
-  const itinerariesColl = expedition.itinerariesCollection as
-    | { items?: unknown[] }
-    | undefined;
-  const firstIt = (itinerariesColl?.items?.[0] ?? {}) as Record<string, unknown>;
-
-  const startLoc = contentfulString(firstIt.startLocation);
-  const endLoc = contentfulString(firstIt.endLocation);
-  const startPort = contentfulString(
-    (firstIt.startPort as { displayName?: string } | undefined)?.displayName
-  );
-  const endPort = contentfulString(
-    (firstIt.endPort as { displayName?: string } | undefined)?.displayName
-  );
-
-  const startPlace = startLoc || startPort;
-  const endPlace = endLoc || endPort;
-  if (!startPlace && !endPlace) return null;
-
-  return {
-    startPlace,
-    endPlace,
-    durationDays,
-  };
-}
-
-function portCallsForStartEnd(
-  startPlace: string,
-  endPlace: string,
-  durationDays: number
-): PortCall[] {
-  const s = startPlace.trim();
-  const e = endPlace.trim();
-  if (!s && !e) return [];
-  if (s && e && s !== e) {
-    return [
-      { day: 1, port: s, isSeaDay: false },
-      { day: Math.max(1, durationDays), port: e, isSeaDay: false },
-    ];
-  }
-  const one = s || e;
-  return [{ day: 1, port: one, isSeaDay: false }];
-}
-
-const expeditionEndpointsCache = new Map<string, ExpeditionEndpoints | null>();
-
-async function loadExpeditionEndpointsForSlug(
-  pageSlug: string
-): Promise<{ parsed: ExpeditionEndpoints | null; fetchedNetwork: boolean }> {
-  const key = pageSlug;
-  if (expeditionEndpointsCache.has(key)) {
-    return { parsed: expeditionEndpointsCache.get(key)!, fetchedNetwork: false };
-  }
-
-  await sleep(parseInt(process.env.LINDBLAD_SCRAPE_DELAY_MS ?? "600", 10));
-
-  const url = `${EXPEDITIONS_ORIGIN}/expeditions/${encodeURIComponent(pageSlug)}`;
-  logger.debug({ url }, "Lindblad expedition page (endpoints only)");
-  const { statusCode, body } = await request(url, {
-    headers: { "User-Agent": USER_AGENT, Accept: "text/html" },
-  });
-  const html = await body.text();
-  if (statusCode !== 200) {
-    logger.warn({ url, statusCode }, "Expedition page fetch failed");
-    expeditionEndpointsCache.set(key, null);
-    return { parsed: null, fetchedNetwork: true };
-  }
-
-  const json = extractNextDataJson(html);
-  const parsed = json ? parseExpeditionEndpointsFromNextData(json) : null;
-  expeditionEndpointsCache.set(key, parsed);
-  return { parsed, fetchedNetwork: true };
-}
-
 function hitMatchesShipFilter(
   hit: AlgoliaExpeditionHit,
   filterLower: string
@@ -345,10 +218,8 @@ export async function scrapeLindbladOfficialSite(
       lindbladTargetShipAllowlist: useTargetShipAllowlist,
       lindbladAllowAllShips: allowAllShips,
     },
-    "Lindblad expeditions.com scrape (Algolia + embark/disembark from expedition pages)"
+    "Lindblad expeditions.com scrape (Algolia minimal fields)"
   );
-
-  expeditionEndpointsCache.clear();
 
   let hits = await fetchAllExpeditionHits(
     shipFilter && shipFilter.trim() ? shipFilter.trim() : undefined
@@ -365,8 +236,6 @@ export async function scrapeLindbladOfficialSite(
 
   const sailings: Sailing[] = [];
   const seenDeparture = new Set<string>();
-  let expeditionPagesFetched = 0;
-  let endpointParseFailures = 0;
 
   for (const hit of hits) {
     if (filterLower && !hitMatchesShipFilter(hit, filterLower)) {
@@ -382,31 +251,7 @@ export async function scrapeLindbladOfficialSite(
     const pageSlug = hit.pageSlug?.trim();
     if (!pageSlug) continue;
 
-    let endpoints: ExpeditionEndpoints | null = null;
-    try {
-      const { parsed, fetchedNetwork } = await loadExpeditionEndpointsForSlug(
-        pageSlug
-      );
-      endpoints = parsed;
-      if (fetchedNetwork) {
-        expeditionPagesFetched++;
-        if (!parsed) endpointParseFailures++;
-      }
-    } catch (err) {
-      logger.warn({ pageSlug, err }, "Expedition endpoints parse failed");
-      endpointParseFailures++;
-    }
-
-    const durationDays =
-      endpoints?.durationDays ?? durationDaysFromHit(hit);
-    const startPlace = endpoints?.startPlace?.trim() ?? "";
-    const endPlace = endpoints?.endPlace?.trim() ?? "";
-    const ports = portCallsForStartEnd(startPlace, endPlace, durationDays);
-    const departurePort = startPlace || endPlace;
-
     const itineraryName = hit.name?.trim() || "Expedition";
-    const priceFrom =
-      hit.lowestDiscountedPrice ?? hit.lowestFullPrice ?? undefined;
     const expeditionUrl = `${EXPEDITIONS_ORIGIN}/expeditions/${pageSlug}`;
 
     for (const dep of hit.departureDates ?? []) {
@@ -426,23 +271,20 @@ export async function scrapeLindbladOfficialSite(
       seenDeparture.add(dep.departureId);
 
       const departureDate = ymdFromUnixSeconds(t);
-      const returnDate = addDaysYmd(departureDate, Math.max(0, durationDays - 1));
 
       const sailing: Sailing = {
         shipName,
         departureDate,
-        returnDate,
-        duration: durationDays,
+        returnDate: departureDate,
+        duration: 1,
         itineraryName,
-        departurePort,
-        ports,
+        departurePort: "",
+        ports: [],
         url: expeditionUrl,
-        externalID: dep.departureId?.trim() || undefined,
+        externalID: dep.departureId?.trim()
+          ? lindbladPrefixedExternalId(shipName, dep.departureId)
+          : undefined,
       };
-      if (priceFrom != null) {
-        sailing.priceFrom = priceFrom;
-        sailing.currency = "USD";
-      }
 
       sailings.push(sailing);
     }
@@ -468,12 +310,10 @@ export async function scrapeLindbladOfficialSite(
     scrapeDiagnostics: {
       algoliaIndex: algoliaConfig().index,
       expeditionHits: hits.length,
-      expeditionPagesFetched,
-      itineraryNullOrEmpty: endpointParseFailures,
-      lindbladEndpointsOnly: true,
       departureRowsSeen: seenDeparture.size,
       lindbladTargetShipAllowlist: useTargetShipAllowlist,
       lindbladAllowAllShips: allowAllShips,
+      lindbladMinimalFieldsOnly: true,
     },
   };
 
